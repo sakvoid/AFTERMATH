@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -97,6 +98,9 @@ pub fn run_tui(state: &mut AppState) -> AppResult<()> {
     if let Some(job) = &state.active_job {
         job.request_cancel();
     }
+    if let Some(demo) = &state.active_demo {
+        demo.request_cancel();
+    }
     drop(guard);
     result
 }
@@ -118,6 +122,8 @@ fn run_loop(
         let animating = state.window_focused
             && !state.paused
             && (state.splash_started_at.is_some()
+                || state.active_job.is_some()
+                || state.active_demo.is_some()
                 || state.active_appearance().motion == crate::config::MotionMode::Full);
 
         let should_draw =
@@ -140,9 +146,11 @@ fn run_loop(
         if event::poll(wait)? {
             match event::read()? {
                 Event::Key(key) => {
-                    // Drain only immediate key action cleanly and redraw immediately.
-                    state.handle_key(key);
-                    dirty = true;
+                    // Windows Crossterm emits Press, Repeat, and Release; ignore Release to stop double-firing.
+                    if key.kind != KeyEventKind::Release {
+                        state.handle_key(key);
+                        dirty = true;
+                    }
                 }
                 Event::Mouse(mouse) => {
                     if state.handle_mouse(mouse) {

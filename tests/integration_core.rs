@@ -558,3 +558,295 @@ fn background_worker_preserves_job_id_while_switching_themes() {
         EvidenceLabel::VerifiedForCheck
     );
 }
+
+#[test]
+fn load_workspace_from_outside_repo_restores_persisted_isolation_and_config() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("demo-repo");
+    let app_root = tmp.path().join("app");
+    let outside_dir = tmp.path().join("somewhere-else");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let dirs = AppDirs::from_root(&app_root);
+
+    init_itinerary_fixture(&repo).unwrap();
+    let cfg = load_project_config(&repo).unwrap();
+    let blobs = BlobStore::open(dirs.blobs_dir()).unwrap();
+    let store = Store::open(&dirs.db_path()).unwrap();
+
+    let (session, cp1, _) = start_session(
+        &repo,
+        &cfg,
+        "outside load test",
+        &store,
+        &blobs,
+        "fake-runner",
+        "aftermath-fixture:local",
+        "sha256:fake",
+        &[],
+    )
+    .unwrap();
+    let r1 = record_run(
+        &store,
+        &session.id,
+        &cp1.id,
+        "itinerary",
+        "chk1",
+        "sha256:fake",
+        "fail",
+        1,
+        10,
+        Some("CACHE_MISS".into()),
+        "CACHE_MISS".into(),
+    )
+    .unwrap();
+    apply_itinerary_pass_edits(&repo).unwrap();
+    let cp2 = record_checkpoint(
+        &repo,
+        &session,
+        "fixed",
+        &store,
+        &blobs,
+        RuntimeFacts {
+            os: "windows".into(),
+            runner_mode: "fake-runner".into(),
+            runner_image: "aftermath-fixture:local".into(),
+            image_id: "sha256:fake".into(),
+            cwd: ".".into(),
+            env_present: vec![],
+        },
+        &[],
+    )
+    .unwrap();
+    let r2 = record_run(
+        &store,
+        &session.id,
+        &cp2.id,
+        "itinerary",
+        "chk1",
+        "sha256:fake",
+        "pass",
+        0,
+        10,
+        None,
+        "ok".into(),
+    )
+    .unwrap();
+    stop_session(&store, &session.id).unwrap();
+
+    let fail_files = load_checkpoint_bytes(&store.list_entries(&cp1.id).unwrap(), &blobs).unwrap();
+    let pass_files = load_checkpoint_bytes(&store.list_entries(&cp2.id).unwrap(), &blobs).unwrap();
+    let req = IsolationRequest {
+        incident_id: "i-outside".into(),
+        check_name: "itinerary".into(),
+        check: cfg.checks["itinerary"].clone(),
+        check_digest: "chk1".into(),
+        from_checkpoint_id: cp1.id.clone(),
+        to_checkpoint_id: cp2.id.clone(),
+        from_cwd: ".".into(),
+        to_cwd: ".".into(),
+        from_completeness: cp1.completeness.clone(),
+        omitted_paths: vec![],
+        fail_files,
+        pass_files,
+        linked_units: vec![],
+        failure: FailureSignature {
+            exit: 1,
+            marker: "CACHE_MISS".into(),
+            summary: "CACHE_MISS".into(),
+        },
+        max_trials: 24,
+        max_seconds: 60,
+        repeats: 2,
+        extra_sentinels: vec![],
+    };
+    let iso = run_isolation(
+        &req,
+        &FakeRunner::new(FakeProbeMode::ContentEvaluated),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    aftermath::cli::persist_isolation_result(&store, &session, &r1.id, Some(&r2.id), &iso).unwrap();
+
+    let mut warn = None;
+    let loaded = aftermath::cli::load_workspace_data(&dirs, &outside_dir, &mut warn);
+    assert!(loaded.pending_isolation.is_some());
+    assert!(loaded.isolation.is_some());
+    let loaded_iso = loaded.isolation.unwrap();
+    assert_eq!(loaded_iso.evidence, EvidenceLabel::VerifiedForCheck);
+    assert_eq!(loaded_iso.candidate_files, vec!["src/cache.rs"]);
+    assert_eq!(loaded_iso.discarded_files, vec!["src/routes.rs"]);
+    assert!(loaded.export_markdown.contains("verified_for_check"));
+    assert!(!loaded.scope_included.is_empty());
+    assert!(!loaded.recall_items.is_empty());
+}
+
+#[test]
+fn poll_worker_refreshes_export_and_recall_after_completion() {
+    let tmp = tempdir().unwrap();
+    let app_root = tmp.path().join("app");
+    let dirs = AppDirs::from_root(&app_root);
+    let store = Store::open(&dirs.db_path()).unwrap();
+    let session = aftermath::store::SessionRecord {
+        id: "s-poll".into(),
+        root_id: "r-poll".into(),
+        root_path: tmp.path().to_string_lossy().into_owned(),
+        project_alias: "poll-svc".into(),
+        label: "poll".into(),
+        mode: "explicit".into(),
+        state: "STOPPED".into(),
+        started_at: Utc::now().to_rfc3339(),
+        stopped_at: Some(Utc::now().to_rfc3339()),
+        include_patterns: vec![],
+        exclude_patterns: vec![],
+        max_file_kib: 256,
+        max_session_mib: 64,
+        retention_days: 14,
+        config_digest: "d".into(),
+        bytes_used: 0,
+    };
+    store.insert_session(&session).unwrap();
+    store
+        .insert_checkpoint(
+            &aftermath::store::CheckpointRecord {
+                id: "c1".into(),
+                session_id: "s-poll".into(),
+                seq: 1,
+                label: "fail".into(),
+                time: Utc::now().to_rfc3339(),
+                manifest_digest: "m1".into(),
+                completeness: "complete".into(),
+                omitted_paths: vec![],
+                runtime: RuntimeFacts {
+                    os: "windows".into(),
+                    runner_mode: "fake-runner".into(),
+                    runner_image: "aftermath-fixture:local".into(),
+                    image_id: "sha256:fake".into(),
+                    cwd: ".".into(),
+                    env_present: vec![],
+                },
+                bytes_used: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    store
+        .insert_checkpoint(
+            &aftermath::store::CheckpointRecord {
+                id: "c2".into(),
+                session_id: "s-poll".into(),
+                seq: 2,
+                label: "pass".into(),
+                time: Utc::now().to_rfc3339(),
+                manifest_digest: "m2".into(),
+                completeness: "complete".into(),
+                omitted_paths: vec![],
+                runtime: RuntimeFacts {
+                    os: "windows".into(),
+                    runner_mode: "fake-runner".into(),
+                    runner_image: "aftermath-fixture:local".into(),
+                    image_id: "sha256:fake".into(),
+                    cwd: ".".into(),
+                    env_present: vec![],
+                },
+                bytes_used: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    let r1 = record_run(
+        &store,
+        "s-poll",
+        "c1",
+        "itinerary",
+        "d",
+        "sha256:fake",
+        "fail",
+        1,
+        10,
+        Some("CACHE_MISS".into()),
+        "fail".into(),
+    )
+    .unwrap();
+    let r2 = record_run(
+        &store,
+        "s-poll",
+        "c2",
+        "itinerary",
+        "d",
+        "sha256:fake",
+        "pass",
+        0,
+        10,
+        None,
+        "pass".into(),
+    )
+    .unwrap();
+    let pair = aftermath::incident::pair_incident(&[r1, r2], None, None, None).unwrap();
+
+    let data = LoadedWorkspaceData {
+        session: Some(session),
+        paired_incident: Some(pair),
+        ..Default::default()
+    };
+    let mut state = AppState::new(
+        dirs,
+        AppearanceConfig::default(),
+        None,
+        None,
+        false,
+        AppView::Isolate,
+        false,
+        data,
+    );
+    let mut fail_files = BTreeMap::new();
+    fail_files.insert("src/cache.rs".into(), (b"v1".to_vec(), "100644".into()));
+    let mut pass_files = BTreeMap::new();
+    pass_files.insert("src/cache.rs".into(), (b"v2".to_vec(), "100644".into()));
+    let req = IsolationRequest {
+        incident_id: "i-poll".into(),
+        check_name: "itinerary".into(),
+        check: aftermath::config::CheckDefinition {
+            argv: vec!["/fixture/probe".into(), "itinerary".into()],
+            cwd: ".".into(),
+            timeout_s: 15,
+            runner_image: "aftermath-fixture:local".into(),
+            expected_exit: 0,
+            failure_marker: "CACHE_MISS".into(),
+            env_allowlist: vec![],
+        },
+        check_digest: "chk1".into(),
+        from_checkpoint_id: "c1".into(),
+        to_checkpoint_id: "c2".into(),
+        from_cwd: ".".into(),
+        to_cwd: ".".into(),
+        from_completeness: "complete".into(),
+        omitted_paths: vec![],
+        fail_files,
+        pass_files,
+        linked_units: vec![],
+        failure: FailureSignature {
+            exit: 1,
+            marker: "CACHE_MISS".into(),
+            summary: "CACHE_MISS".into(),
+        },
+        max_trials: 24,
+        max_seconds: 60,
+        repeats: 2,
+        extra_sentinels: vec![],
+    };
+    state.start_background_job(
+        req,
+        std::sync::Arc::new(FakeRunner::new(FakeProbeMode::CacheKey)),
+    );
+    for _ in 0..50 {
+        state.poll_worker();
+        if state.data.isolation.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(state.data.export_markdown.contains("verified_for_check"));
+    assert!(state.data.export_markdown.contains("src/cache.rs"));
+    assert_eq!(state.data.recall_items.len(), 1);
+}

@@ -1343,13 +1343,56 @@ fn build_tui_state(
     ))
 }
 
+/// Recursively clear read-only flags (e.g. Windows `.git/objects/**`) before deleting a directory.
+fn remove_dir_all_force(path: &Path) -> AppResult<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    clear_readonly_recursive(path);
+    std::fs::remove_dir_all(path)
+        .map_err(|e| AppError::storage(format!("Failed to clean {}: {e}", path.display())))
+}
+
+fn clear_readonly_recursive(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        if meta.file_type().is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    clear_readonly_recursive(&entry.path());
+                }
+            }
+        }
+    }
+}
+
 /// Create a real self-contained demo session inside `<data_dir>/demo-itinerary`
 /// (only invoked when the user explicitly triggers `[d] Try 1-min demo`).
 /// Never touches any user repository and never fabricates container check results.
 pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, String)> {
+    setup_and_load_demo_with_progress(dirs, &AtomicBool::new(false), |_| {})
+}
+
+/// Progress-reporting variant of `setup_and_load_demo` used by the background TUI worker.
+pub fn setup_and_load_demo_with_progress(
+    dirs: &AppDirs,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(&str),
+) -> AppResult<(LoadedWorkspaceData, String)> {
+    use std::sync::atomic::Ordering;
+
+    if cancel.load(Ordering::SeqCst) {
+        return Err(AppError::cancelled("Demo setup cancelled."));
+    }
     let demo_repo = dirs.data_dir.join("demo-itinerary");
+    on_progress("Demo 1/4: preparing temp Git repo...");
     if demo_repo.exists() {
-        let _ = std::fs::remove_dir_all(&demo_repo);
+        remove_dir_all_force(&demo_repo)?;
     }
     init_itinerary_fixture(&demo_repo)?;
 
@@ -1378,6 +1421,9 @@ pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, St
         ReplayCapability::Unavailable { .. } => ("container-unavailable", "unresolved", false),
     };
 
+    if cancel.load(Ordering::SeqCst) {
+        return Err(AppError::cancelled("Demo setup cancelled."));
+    }
     let (session, cp1, _) = start_session(
         &demo_repo,
         &cfg,
@@ -1391,7 +1437,9 @@ pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, St
     )?;
 
     let check_digest = crate::config::ProjectConfig::check_digest("itinerary", check_def)?;
+    let mut docker_ran_ok = docker_ready;
     if docker_ready {
+        on_progress("Demo 2/4: running failing check in Docker...");
         let f1 = load_checkpoint_bytes(&store.list_entries(&cp1.id)?, &blobs)?;
         let exec1 = docker.run_trial(
             &TrialInput {
@@ -1406,12 +1454,20 @@ pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, St
                 applied_paths: vec![],
                 extra_sentinels: vec![],
             },
-            &AtomicBool::new(false),
+            cancel,
         )?;
-        let v1 = if exec1.outcome == TrialOutcome::Passed {
-            "pass"
-        } else {
-            "fail"
+        if exec1.cancelled {
+            let _ = stop_session(&store, &session.id);
+            return Err(AppError::cancelled("Demo setup cancelled."));
+        }
+        let v1 = match exec1.outcome {
+            TrialOutcome::Passed => "pass",
+            TrialOutcome::Timeout => "timeout",
+            TrialOutcome::HarnessError => {
+                docker_ran_ok = false;
+                "error"
+            }
+            _ => "fail",
         };
         let _ = record_run(
             &store,
@@ -1428,6 +1484,11 @@ pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, St
         )?;
     }
 
+    if cancel.load(Ordering::SeqCst) {
+        let _ = stop_session(&store, &session.id);
+        return Err(AppError::cancelled("Demo setup cancelled."));
+    }
+    on_progress("Demo 3/4: applying fix + unrelated edit...");
     // Apply the real fix (src/cache.rs) plus an irrelevant comment edit (src/routes.rs).
     crate::fixture_gen::apply_itinerary_pass_edits(&demo_repo)?;
     let cp2 = record_checkpoint(
@@ -1447,7 +1508,8 @@ pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, St
         &[],
     )?;
 
-    if docker_ready {
+    if docker_ready && docker_ran_ok {
+        on_progress("Demo 4/4: running passing check in Docker...");
         let f2 = load_checkpoint_bytes(&store.list_entries(&cp2.id)?, &blobs)?;
         let exec2 = docker.run_trial(
             &TrialInput {
@@ -1462,12 +1524,20 @@ pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, St
                 applied_paths: vec![],
                 extra_sentinels: vec![],
             },
-            &AtomicBool::new(false),
+            cancel,
         )?;
-        let v2 = if exec2.outcome == TrialOutcome::Passed {
-            "pass"
-        } else {
-            "fail"
+        if exec2.cancelled {
+            let _ = stop_session(&store, &session.id);
+            return Err(AppError::cancelled("Demo setup cancelled."));
+        }
+        let v2 = match exec2.outcome {
+            TrialOutcome::Passed => "pass",
+            TrialOutcome::Timeout => "timeout",
+            TrialOutcome::HarnessError => {
+                docker_ran_ok = false;
+                "error"
+            }
+            _ => "fail",
         };
         let _ = record_run(
             &store,
@@ -1488,13 +1558,154 @@ pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, St
 
     let mut warn = None;
     let data = load_workspace_data(dirs, &demo_repo, &mut warn);
-    let note = if docker_ready {
-        "✓ Real demo loaded (fail + fix captured in Docker)! Press [i] to find culprit.".to_string()
+    let note = if docker_ready && docker_ran_ok {
+        "✓ Demo ready (fail + fix captured in Docker). Press [i] to find culprit.".to_string()
+    } else if docker_ready {
+        "✓ Demo snapshots saved, but Docker check returned harness error.".to_string()
     } else {
-        "✓ Demo snapshots loaded (Docker offline — browse Timeline & Review; replay unavailable)."
-            .to_string()
+        "✓ Demo snapshots loaded (Docker offline — browse Timeline & Review).".to_string()
     };
     Ok((data, note))
+}
+
+fn load_isolation_from_store(
+    store: &Store,
+    inc: &IncidentRecord,
+    all_changed_paths: &[String],
+    runner_mode: &str,
+    image_id: &str,
+) -> Option<IsolationResult> {
+    let raw = inc.report_json.as_deref()?;
+    let rep: crate::export::IncidentReportV1 = serde_json::from_str(raw).ok()?;
+    let trials_db = store.list_trials(&inc.id).unwrap_or_default();
+    let trials: Vec<crate::reduce::TrialRecord> = trials_db
+        .into_iter()
+        .map(|t| {
+            let phase = match t.phase.as_str() {
+                "control_fail" => crate::reduce::TrialPhase::ControlFail,
+                "control_pass" => crate::reduce::TrialPhase::ControlPass,
+                "verify_subset" => crate::reduce::TrialPhase::VerifySubset,
+                "verify_empty" => crate::reduce::TrialPhase::VerifyEmpty,
+                "minimality" => crate::reduce::TrialPhase::Minimality,
+                _ => crate::reduce::TrialPhase::Reduce,
+            };
+            let outcome = match t.outcome.as_str() {
+                "passed" => TrialOutcome::Passed,
+                "matched_failure" => TrialOutcome::MatchedFailure,
+                "different_failure" => TrialOutcome::DifferentFailure,
+                "timeout" => TrialOutcome::Timeout,
+                "skipped_budget" => TrialOutcome::SkippedBudget,
+                _ => TrialOutcome::HarnessError,
+            };
+            crate::reduce::TrialRecord {
+                id: t.trial_seq.max(0) as usize,
+                phase,
+                applied_files: t.applied_files,
+                removed_files: t.removed_files,
+                outcome,
+                exit_code: t.exit_code,
+                marker: t.marker,
+                duration_ms: t.duration_ms,
+                cached: t.cached,
+                input_digest: t.input_digest,
+                container_id: t.container_id,
+                note: t.note,
+            }
+        })
+        .collect();
+    let evidence = EvidenceLabel::parse_lossy(&rep.evidence);
+    let discarded_files: Vec<String> = all_changed_paths
+        .iter()
+        .filter(|p| !rep.candidate_files.contains(*p))
+        .cloned()
+        .collect();
+    let elapsed_ms: u64 = trials
+        .iter()
+        .filter(|t| !t.cached)
+        .map(|t| t.duration_ms)
+        .sum();
+    let one_change_minimal = evidence == EvidenceLabel::VerifiedForCheck
+        && (rep.candidate_files.len() <= 1
+            || trials
+                .iter()
+                .any(|t| t.phase == crate::reduce::TrialPhase::Minimality));
+    let reason = if evidence == EvidenceLabel::VerifiedForCheck {
+        format!(
+            "Persisted result: {} passed subset and failed empty control ({} trials).",
+            rep.candidate_files.join(", "),
+            rep.trials.used
+        )
+    } else {
+        format!(
+            "Persisted result: {} ({} / {} trials).",
+            evidence.display_label(),
+            rep.trials.used,
+            rep.trials.limit
+        )
+    };
+    Some(IsolationResult {
+        incident_id: rep.incident,
+        check_name: rep.check,
+        from_checkpoint_id: rep.from,
+        to_checkpoint_id: rep.to,
+        image_id: image_id.to_string(),
+        runner_mode: runner_mode.to_string(),
+        evidence,
+        failure: crate::incident::FailureSignature {
+            exit: rep.failure.exit,
+            marker: rep.failure.marker,
+            summary: String::new(),
+        },
+        candidate_files: rep.candidate_files.clone(),
+        best_tested_set: rep.candidate_files,
+        discarded_files,
+        trials,
+        trials_used: rep.trials.used,
+        trials_limit: rep.trials.limit,
+        elapsed_ms,
+        time_limit_ms: 0,
+        controls: rep.controls,
+        one_change_minimal,
+        limits: rep.limits,
+        reason,
+        cancelled: false,
+    })
+}
+
+/// Rebuild export markdown and recall index entries in-memory after an in-TUI isolation completes.
+pub fn refresh_workspace_after_isolation(dirs: &AppDirs, data: &mut LoadedWorkspaceData) {
+    let Ok(store) = Store::open(&dirs.db_path()) else {
+        return;
+    };
+    if let Ok(items) = store.search_recall("", None, None, None) {
+        data.recall_items = items;
+    }
+    let Some(session) = &data.session else {
+        return;
+    };
+    let project_cfg = load_project_config(&PathBuf::from(&session.root_path)).ok();
+    if let Some(iso) = &data.isolation {
+        let rep = build_incident_report_v1(
+            &iso.incident_id,
+            &iso.check_name,
+            &iso.from_checkpoint_id,
+            &iso.to_checkpoint_id,
+            iso.evidence.as_str(),
+            &iso.failure,
+            &iso.candidate_files,
+            iso.trials_used,
+            iso.trials_limit,
+            iso.controls.clone(),
+            &iso.limits,
+            &[],
+        );
+        let argv = project_cfg
+            .as_ref()
+            .and_then(|c| c.checks.get(&rep.check).map(|d| d.argv.clone()))
+            .unwrap_or_else(|| vec!["/fixture/probe".into(), rep.check.clone()]);
+        data.export_markdown =
+            build_export_markdown(&session.project_alias, &argv, &rep, &iso.reason, true, &[]);
+    }
 }
 
 pub fn load_workspace_data(
@@ -1506,12 +1717,12 @@ pub fn load_workspace_data(
     let repo_root = detect_git_root(cwd).ok();
     data.repo_root = repo_root.clone();
 
-    let image_ref = repo_root
+    let mut probed_image = repo_root
         .as_deref()
         .and_then(|r| load_project_config(r).ok())
         .and_then(|c| c.checks.values().next().map(|ch| ch.runner_image.clone()))
         .unwrap_or_else(|| "aftermath-fixture:local".to_string());
-    data.replay_capability = DockerRunner::new().probe_capability(&image_ref);
+    data.replay_capability = DockerRunner::new().probe_capability(&probed_image);
 
     if let Some(root) = &repo_root {
         data.project_alias = root
@@ -1554,14 +1765,39 @@ pub fn load_workspace_data(
     let Some(session) = session else {
         return data;
     };
+    let session_root = PathBuf::from(&session.root_path);
+    let cwd_matches_session = root_id.as_deref() == Some(session.root_id.as_str());
+    let effective_root = if cwd_matches_session {
+        repo_root.clone().unwrap_or_else(|| session_root.clone())
+    } else {
+        session_root.clone()
+    };
+
     data.project_alias = session.project_alias.clone();
     data.events = store.list_events(&session.id).unwrap_or_default();
     data.checkpoints = store.list_checkpoints(&session.id).unwrap_or_default();
     data.runs = store.list_runs(&session.id).unwrap_or_default();
 
-    let project_cfg = repo_root
-        .as_deref()
-        .and_then(|r| load_project_config(r).ok());
+    let project_cfg = load_project_config(&effective_root).ok();
+    if let Some(cfg) = &project_cfg {
+        if let Some(img) = cfg.checks.values().next().map(|ch| ch.runner_image.clone()) {
+            if img != probed_image {
+                probed_image = img;
+                data.replay_capability = DockerRunner::new().probe_capability(&probed_image);
+            }
+        }
+        if !cwd_matches_session {
+            if let Ok(scope) = preview_scope(&effective_root, cfg, &[]) {
+                data.scope_included = scope.included_paths;
+                data.scope_omitted = scope
+                    .omitted_paths
+                    .into_iter()
+                    .map(|o| (o.path, o.reason))
+                    .collect();
+            }
+        }
+    }
+
     let linked_units = project_cfg
         .as_ref()
         .map(|c| c.linked_units.clone())
@@ -1571,7 +1807,19 @@ pub fn load_workspace_data(
         .map(|c| c.checks.keys().cloned().collect())
         .unwrap_or_default();
 
-    let pair = pair_incident(&data.runs, None, None, None);
+    let raw_pair = pair_incident(&data.runs, None, None, None);
+    let pair = raw_pair.and_then(|rp| {
+        let fc = data
+            .checkpoints
+            .iter()
+            .find(|c| c.id == rp.fail_run.checkpoint_id);
+        let pc = rp
+            .pass_run
+            .as_ref()
+            .and_then(|pr| data.checkpoints.iter().find(|c| c.id == pr.checkpoint_id));
+        pair_incident(&data.runs, fc, pc, None)
+    });
+
     if let Some(ref p) = pair {
         if let (Some(b), Some(fc), Some(pc)) = (
             blobs.as_ref(),
@@ -1597,8 +1845,7 @@ pub fn load_workspace_data(
                     let mut paths: Vec<String> = ff.keys().chain(pf.keys()).cloned().collect();
                     paths.sort();
                     paths.dedup();
-                    let live =
-                        snapshot_working_tree_digests(&PathBuf::from(&session.root_path), &paths);
+                    let live = snapshot_working_tree_digests(&effective_root, &paths);
                     data.recovery_items = build_recovery_preview(&ff, &pf, &live);
                     data.review = Some(build_session_review(
                         &session.id,
@@ -1630,9 +1877,7 @@ pub fn load_workspace_data(
                                 )[..8]
                             );
                             let mut all_linked = linked_units.clone();
-                            for (old_p, new_p) in
-                                detect_git_renames(&PathBuf::from(&session.root_path))
-                            {
+                            for (old_p, new_p) in detect_git_renames(&effective_root) {
                                 all_linked.push(vec![old_p, new_p]);
                             }
                             data.pending_isolation = Some(IsolationRequest {
@@ -1664,27 +1909,78 @@ pub fn load_workspace_data(
                 }
             }
         }
+    } else if let (Some(b), Some(fc), Some(pc)) = (
+        blobs.as_ref(),
+        data.checkpoints.first(),
+        data.checkpoints
+            .last()
+            .filter(|_| data.checkpoints.len() >= 2),
+    ) {
+        if let (Ok(fe), Ok(pe)) = (store.list_entries(&fc.id), store.list_entries(&pc.id)) {
+            if let (Ok(ff), Ok(pf)) = (load_checkpoint_files(&fe, b), load_checkpoint_files(&pe, b))
+            {
+                data.diffs = compute_checkpoint_diff(&ff, &pf);
+                let mut paths: Vec<String> = ff.keys().chain(pf.keys()).cloned().collect();
+                paths.sort();
+                paths.dedup();
+                let live = snapshot_working_tree_digests(&effective_root, &paths);
+                data.recovery_items = build_recovery_preview(&ff, &pf, &live);
+                data.review = Some(build_session_review(
+                    &session.id,
+                    Some(&fc.id),
+                    Some(&pc.id),
+                    &ff,
+                    &pf,
+                    &data.runs,
+                    &configured_checks,
+                ));
+            }
+        }
     }
     data.paired_incident = pair;
 
+    let changed_paths: Vec<String> = data.diffs.iter().map(|d| d.path.clone()).collect();
+    let (runner_mode, image_id) = match &data.replay_capability {
+        ReplayCapability::Available {
+            runner_kind,
+            image_id,
+            ..
+        } => (runner_kind.as_str(), image_id.as_str()),
+        ReplayCapability::Unavailable { .. } => ("persisted", "persisted"),
+    };
+
     if let Ok(incidents) = store.list_incidents(&session.id) {
         if let Some(inc) = incidents.first() {
+            data.isolation =
+                load_isolation_from_store(&store, inc, &changed_paths, runner_mode, image_id);
             if let Some(raw) = &inc.report_json {
                 if let Ok(rep) = serde_json::from_str::<crate::export::IncidentReportV1>(raw) {
                     let argv = project_cfg
                         .as_ref()
                         .and_then(|c| c.checks.get(&rep.check).map(|d| d.argv.clone()))
                         .unwrap_or_else(|| vec!["/fixture/probe".into(), rep.check.clone()]);
+                    let summary = data
+                        .isolation
+                        .as_ref()
+                        .map(|iso| iso.reason.as_str())
+                        .unwrap_or("Persisted incident report.");
                     data.export_markdown = build_export_markdown(
                         &session.project_alias,
                         &argv,
                         &rep,
-                        "Persisted incident report.",
+                        summary,
                         true,
                         &[],
                     );
                 }
             }
+        }
+    }
+
+    if data.isolation.is_none() {
+        if let Ok((rep, argv, summary)) = build_fallback_report(&store, &session) {
+            data.export_markdown =
+                build_export_markdown(&session.project_alias, &argv, &rep, summary, true, &[]);
         }
     }
 
@@ -1878,4 +2174,26 @@ fn confirm_prompt(prompt: &str) -> AppResult<bool> {
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn remove_dir_all_force_deletes_readonly_git_style_files() {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("demo");
+        let obj_dir = target.join(".git/objects/ab");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        let ro_file = obj_dir.join("cdef1234");
+        std::fs::write(&ro_file, b"immutable").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        remove_dir_all_force(&target).unwrap();
+        assert!(!target.exists());
+    }
 }

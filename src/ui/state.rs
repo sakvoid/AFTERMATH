@@ -1,10 +1,12 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 
 use crate::config::{
@@ -20,7 +22,7 @@ use crate::replay::{ReplayCapability, ReplayRunner};
 use crate::review::SessionReview;
 use crate::scenes::{LastVerdict, SceneSessionState, SceneSignals, ThemeId};
 use crate::store::{CheckpointRecord, EventRecord, RecallRecord, RunRecord, SessionRecord};
-use crate::ui::worker::{ActiveJobHandle, WorkerEvent};
+use crate::ui::worker::{ActiveJobHandle, DemoJobHandle, DemoWorkerEvent, WorkerEvent};
 
 pub const SPLASH_DURATION: Duration = Duration::from_millis(2400);
 
@@ -165,14 +167,26 @@ pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("splash", "Replay 2.4s launch splash"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DemoAction {
+    #[default]
+    None,
+    RunDemo,
+    OpenIsolate,
+    OpenExport,
+    OpenHelp,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HitRegions {
     pub art_canvas: Rect,
+    pub right_panel: Rect,
     pub prev_theme: Rect,
     pub next_theme: Rect,
     pub swatches: Vec<(Rect, ThemeId)>,
     pub menu_rows: Vec<(Rect, usize)>,
     pub demo_btn: Rect,
+    pub demo_action: DemoAction,
 }
 
 pub struct AppState {
@@ -188,6 +202,8 @@ pub struct AppState {
     pub selected_event_idx: usize,
     pub scrub_cp_idx: usize,
     pub manual_scrub: Option<f64>,
+    pub scroll_offset: usize,
+    pub last_max_scroll: Cell<usize>,
     pub pulse_started_at: Option<Instant>,
     pub filter_failures: bool,
     pub show_diff_modal: bool,
@@ -207,6 +223,7 @@ pub struct AppState {
     pub data: LoadedWorkspaceData,
     pub next_job_id: u64,
     pub active_job: Option<ActiveJobHandle>,
+    pub active_demo: Option<DemoJobHandle>,
     pub custom_status_note: Option<String>,
     pub preview_only_exit: bool,
     pub hits: RefCell<HitRegions>,
@@ -256,6 +273,8 @@ impl AppState {
             selected_event_idx: 0,
             scrub_cp_idx,
             manual_scrub: None,
+            scroll_offset: 0,
+            last_max_scroll: Cell::new(0),
             pulse_started_at: None,
             filter_failures: false,
             show_diff_modal: false,
@@ -280,8 +299,17 @@ impl AppState {
             next_job_id: 1,
             hits: RefCell::new(HitRegions::default()),
             active_job: None,
+            active_demo: None,
             custom_status_note: None,
             preview_only_exit: false,
+        }
+    }
+
+    pub fn set_view(&mut self, next: AppView) {
+        if self.view != next {
+            self.view = next;
+            self.scroll_offset = 0;
+            self.last_max_scroll.set(0);
         }
     }
 
@@ -360,24 +388,68 @@ impl AppState {
 
         if let Some(res) = finished {
             let label = res.evidence.display_label().to_string();
+            let mut persist_err = None;
             if let (Some(session), Some(pair)) = (&self.data.session, &self.data.paired_incident) {
-                if let Ok(store) = crate::store::Store::open(&self.dirs.db_path()) {
-                    let _ = crate::cli::persist_isolation_result(
-                        &store,
-                        session,
-                        &pair.fail_run.id,
-                        pair.pass_run.as_ref().map(|r| r.id.as_str()),
-                        &res,
-                    );
+                match crate::store::Store::open(&self.dirs.db_path()) {
+                    Ok(store) => {
+                        if let Err(e) = crate::cli::persist_isolation_result(
+                            &store,
+                            session,
+                            &pair.fail_run.id,
+                            pair.pass_run.as_ref().map(|r| r.id.as_str()),
+                            &res,
+                        ) {
+                            persist_err = Some(e.message);
+                        }
+                    }
+                    Err(e) => persist_err = Some(e.message),
                 }
             }
             self.data.isolation = Some(res);
+            crate::cli::refresh_workspace_after_isolation(&self.dirs, &mut self.data);
             self.active_job = None;
-            self.set_toast(format!("Replay finished: {label}"));
+            if let Some(e) = persist_err {
+                self.set_toast(format!(
+                    "Replay done ({label}), save error: {}",
+                    sanitise_single_line(&e)
+                ));
+            } else {
+                self.set_toast(format!("Replay finished: {label}"));
+            }
         } else if let Some(err) = failed {
             self.custom_status_note = Some(err.clone());
             self.active_job = None;
             self.set_toast(format!("Replay error: {}", sanitise_single_line(&err)));
+        }
+
+        let mut demo_finished: Option<(LoadedWorkspaceData, String)> = None;
+        let mut demo_failed: Option<String> = None;
+        if let Some(demo) = self.active_demo.as_mut() {
+            while let Ok(ev) = demo.rx.try_recv() {
+                match ev {
+                    DemoWorkerEvent::Progress(msg) => {
+                        demo.status_line = msg;
+                    }
+                    DemoWorkerEvent::Finished { data, note } => {
+                        demo_finished = Some((*data, note));
+                    }
+                    DemoWorkerEvent::Failed(err) => {
+                        demo_failed = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some((new_data, note)) = demo_finished {
+            self.scrub_cp_idx = new_data.checkpoints.len().saturating_sub(1);
+            self.manual_scrub = None;
+            self.selected_event_idx = 0;
+            self.scroll_offset = 0;
+            self.data = new_data;
+            self.active_demo = None;
+            self.set_toast(note);
+        } else if let Some(err) = demo_failed {
+            self.active_demo = None;
+            self.set_toast(format!("Demo error: {}", sanitise_single_line(&err)));
         }
     }
 
@@ -581,15 +653,32 @@ impl AppState {
                     return true;
                 }
                 if in_rect(hits.demo_btn) && self.view == AppView::Overview {
-                    self.launch_guided_demo();
-                    return true;
+                    match hits.demo_action {
+                        DemoAction::RunDemo => {
+                            self.launch_guided_demo();
+                            return true;
+                        }
+                        DemoAction::OpenIsolate => {
+                            self.set_view(AppView::Isolate);
+                            return true;
+                        }
+                        DemoAction::OpenExport => {
+                            self.set_view(AppView::Export);
+                            return true;
+                        }
+                        DemoAction::OpenHelp => {
+                            self.help_open = true;
+                            return true;
+                        }
+                        DemoAction::None => {}
+                    }
                 }
                 for (rect, idx) in hits.menu_rows {
                     if in_rect(rect) && self.view == AppView::Overview {
                         self.focused_pane = 1;
                         self.menu_idx = idx;
                         if let Some(target) = AppView::MENU.get(idx) {
-                            self.view = *target;
+                            self.set_view(*target);
                         }
                         return true;
                     }
@@ -611,12 +700,21 @@ impl AppState {
                     self.manual_scrub = Some((cur - 0.06).clamp(0.0, 1.0));
                     return true;
                 }
+                if in_rect(hits.right_panel) && self.view != AppView::Overview {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(2);
+                    return true;
+                }
                 false
             }
             MouseEventKind::ScrollDown => {
                 if in_rect(hits.art_canvas) {
                     let cur = self.manual_scrub.unwrap_or(0.5);
                     self.manual_scrub = Some((cur + 0.06).clamp(0.0, 1.0));
+                    return true;
+                }
+                if in_rect(hits.right_panel) && self.view != AppView::Overview {
+                    let max_s = self.last_max_scroll.get();
+                    self.scroll_offset = (self.scroll_offset + 2).min(max_s);
                     return true;
                 }
                 false
@@ -671,17 +769,52 @@ impl AppState {
     }
 
     pub fn launch_guided_demo(&mut self) {
+        if self.active_demo.is_some() {
+            self.set_toast("Demo setup already running...");
+            return;
+        }
+        if self.active_job.is_some() {
+            self.set_toast("Wait for active replay to finish (or Esc to cancel).");
+            return;
+        }
+        self.active_demo = Some(DemoJobHandle::spawn(self.dirs.clone()));
         self.set_toast("Setting up real 1-min demo...");
-        match crate::cli::setup_and_load_demo(&self.dirs) {
-            Ok((new_data, note)) => {
-                self.scrub_cp_idx = new_data.checkpoints.len().saturating_sub(1);
+    }
+
+    pub fn trigger_isolate_run(&mut self) {
+        if self.active_job.is_some() {
+            self.set_toast("Replay already running (Esc to cancel).");
+            return;
+        }
+        if self.active_demo.is_some() {
+            self.set_toast("Wait for demo setup to finish first.");
+            return;
+        }
+        if !matches!(
+            self.data.replay_capability,
+            ReplayCapability::Available { .. }
+        ) {
+            self.set_toast("Docker offline — start Docker Desktop & rebuild image first.");
+            return;
+        }
+        if let Some(req) = self.data.pending_isolation.clone() {
+            let runner = Arc::new(crate::replay::docker::DockerRunner::new());
+            let id = self.start_background_job(req, runner);
+            self.set_toast(format!("Started restricted Docker replay #{id}"));
+        } else {
+            self.set_toast("Need both a failing and passing run before isolating.");
+        }
+    }
+
+    fn sync_scrub_to_selected_event(&mut self) {
+        let cp_id = self
+            .filtered_events()
+            .get(self.selected_event_idx)
+            .and_then(|e| e.checkpoint_id.clone());
+        if let Some(id) = cp_id {
+            if let Some(idx) = self.data.checkpoints.iter().position(|c| c.id == id) {
+                self.scrub_cp_idx = idx;
                 self.manual_scrub = None;
-                self.selected_event_idx = 0;
-                self.data = new_data;
-                self.set_toast(note);
-            }
-            Err(e) => {
-                self.set_toast(format!("Demo error: {}", sanitise_single_line(&e.message)));
             }
         }
     }
@@ -694,10 +827,18 @@ impl AppState {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // 1. Splash active: ANY key skips and is consumed (never triggers menu actions underneath!)
+        // Ignore key-release events (Windows Crossterm emits Press + Release per keypress).
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let is_repeat = key.kind == KeyEventKind::Repeat;
+
+        // 1. Splash active: ANY fresh press skips and is consumed (never triggers menu actions underneath!)
         if self.splash_started_at.is_some() {
-            self.splash_started_at = None;
-            self.splash_completed_once = true;
+            if !is_repeat {
+                self.splash_started_at = None;
+                self.splash_completed_once = true;
+            }
             return;
         }
 
@@ -713,9 +854,15 @@ impl AppState {
 
         // Global Ctrl+C handling: cancel active job if running, else exit.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if is_repeat {
+                return;
+            }
             if let Some(job) = &self.active_job {
                 job.request_cancel();
                 self.set_toast("Cancelling active replay safely...");
+            } else if let Some(demo) = &self.active_demo {
+                demo.request_cancel();
+                self.set_toast("Cancelling demo setup...");
             } else {
                 self.should_quit = true;
             }
@@ -779,6 +926,9 @@ impl AppState {
 
         // 7. Ambient full-screen mode.
         if self.ambient_mode {
+            if is_repeat {
+                return;
+            }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('q') => {
                     self.ambient_mode = false;
@@ -792,31 +942,43 @@ impl AppState {
 
         // Global shortcuts outside text input.
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.palette.open = true;
-            self.palette.query.clear();
-            self.palette.cursor = 0;
+            if !is_repeat {
+                self.palette.open = true;
+                self.palette.query.clear();
+                self.palette.cursor = 0;
+            }
             return;
         }
 
         match key.code {
             KeyCode::Char('t') => {
-                self.open_theme_picker();
+                if !is_repeat {
+                    self.open_theme_picker();
+                }
                 return;
             }
             KeyCode::Char('d') if self.view == AppView::Overview => {
-                self.launch_guided_demo();
+                if !is_repeat {
+                    self.launch_guided_demo();
+                }
                 return;
             }
             KeyCode::Char('i') => {
-                self.view = AppView::Isolate;
+                if !is_repeat {
+                    self.set_view(AppView::Isolate);
+                }
                 return;
             }
             KeyCode::Char('e') => {
-                self.view = AppView::Export;
+                if !is_repeat {
+                    self.set_view(AppView::Export);
+                }
                 return;
             }
             KeyCode::Char('R') => {
-                self.replay_splash();
+                if !is_repeat {
+                    self.replay_splash();
+                }
                 return;
             }
             KeyCode::Char('[') => {
@@ -828,11 +990,15 @@ impl AppState {
                 return;
             }
             KeyCode::Char('s') => {
-                self.save_current_theme();
+                if !is_repeat {
+                    self.save_current_theme();
+                }
                 return;
             }
             KeyCode::Char(' ') => {
-                self.trigger_pulse();
+                if !is_repeat {
+                    self.trigger_pulse();
+                }
                 return;
             }
             KeyCode::Char(d @ '1'..='9') => {
@@ -845,50 +1011,66 @@ impl AppState {
                 return;
             }
             KeyCode::Char('a') => {
-                self.ambient_mode = !self.ambient_mode;
+                if !is_repeat {
+                    self.ambient_mode = !self.ambient_mode;
+                }
                 return;
             }
             KeyCode::Char('p') => {
-                self.paused = !self.paused;
-                self.set_toast(if self.paused {
-                    "Animation paused"
-                } else {
-                    "Animation resumed"
-                });
+                if !is_repeat {
+                    self.paused = !self.paused;
+                    self.set_toast(if self.paused {
+                        "Animation paused"
+                    } else {
+                        "Animation resumed"
+                    });
+                }
                 return;
             }
             KeyCode::Char('?') => {
-                self.help_open = true;
+                if !is_repeat {
+                    self.help_open = true;
+                }
                 return;
             }
-            KeyCode::Tab => {
-                self.focused_pane = (self.focused_pane + 1) % 2;
-                return;
-            }
-            KeyCode::BackTab => {
-                self.focused_pane = (self.focused_pane + 1) % 2;
+            KeyCode::Tab | KeyCode::BackTab => {
+                if !is_repeat {
+                    self.focused_pane = (self.focused_pane + 1) % 2;
+                }
                 return;
             }
             KeyCode::Char('/') => {
-                self.view = AppView::Recall;
-                self.recall_typing = true;
+                if !is_repeat {
+                    self.set_view(AppView::Recall);
+                    self.recall_typing = true;
+                }
                 return;
             }
             KeyCode::Esc => {
-                if let Some(job) = &self.active_job {
-                    job.request_cancel();
-                    self.set_toast("Cancellation requested; cleaning up...");
-                } else if self.view != AppView::Overview {
-                    self.view = AppView::Overview;
+                if !is_repeat {
+                    if let Some(job) = &self.active_job {
+                        job.request_cancel();
+                        self.set_toast("Cancellation requested; cleaning up...");
+                    } else if let Some(demo) = &self.active_demo {
+                        demo.request_cancel();
+                        self.set_toast("Cancelling demo setup...");
+                    } else if self.view != AppView::Overview {
+                        self.set_view(AppView::Overview);
+                    }
                 }
                 return;
             }
             KeyCode::Char('q') => {
-                if let Some(job) = &self.active_job {
-                    job.request_cancel();
-                    self.set_toast("Cancellation requested; waiting for safe cleanup...");
-                } else {
-                    self.should_quit = true;
+                if !is_repeat {
+                    if let Some(job) = &self.active_job {
+                        job.request_cancel();
+                        self.set_toast("Cancellation requested; waiting for safe cleanup...");
+                    } else if let Some(demo) = &self.active_demo {
+                        demo.request_cancel();
+                        self.set_toast("Cancelling demo setup...");
+                    } else {
+                        self.should_quit = true;
+                    }
                 }
                 return;
             }
@@ -939,8 +1121,8 @@ impl AppState {
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.menu_idx = (self.menu_idx + 1) % AppView::MENU.len();
                 }
-                KeyCode::Enter => {
-                    self.view = AppView::MENU[self.menu_idx];
+                KeyCode::Enter if !is_repeat => {
+                    self.set_view(AppView::MENU[self.menu_idx]);
                 }
                 _ => {}
             },
@@ -948,57 +1130,113 @@ impl AppState {
                 KeyCode::Up | KeyCode::Char('k') => {
                     if self.selected_event_idx > 0 {
                         self.selected_event_idx -= 1;
+                        self.sync_scrub_to_selected_event();
                     }
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     let count = self.filtered_events().len();
                     if self.selected_event_idx + 1 < count {
                         self.selected_event_idx += 1;
+                        self.sync_scrub_to_selected_event();
                     }
                 }
                 KeyCode::Left | KeyCode::Char('h') => {
                     // Read-only checkpoint scrub backward (never touches working tree).
                     if self.scrub_cp_idx > 0 {
                         self.scrub_cp_idx -= 1;
+                        self.manual_scrub = None;
                     }
                 }
                 KeyCode::Right | KeyCode::Char('l') => {
                     if self.scrub_cp_idx + 1 < self.data.checkpoints.len() {
                         self.scrub_cp_idx += 1;
+                        self.manual_scrub = None;
                     }
                 }
-                KeyCode::Char('f') => {
-                    self.filter_failures = !self.filter_failures;
-                    self.selected_event_idx = 0;
+                KeyCode::PageUp => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(8);
                 }
-                KeyCode::Enter => {
+                KeyCode::PageDown => {
+                    self.scroll_offset = (self.scroll_offset + 8).min(self.last_max_scroll.get());
+                }
+                KeyCode::Char('f') => {
+                    if !is_repeat {
+                        self.filter_failures = !self.filter_failures;
+                        self.selected_event_idx = 0;
+                        self.scroll_offset = 0;
+                    }
+                }
+                KeyCode::Enter if !is_repeat => {
                     self.show_diff_modal = true;
                 }
                 _ => {}
             },
-            AppView::Investigate if key.code == KeyCode::Enter => {
-                self.view = AppView::Isolate;
-            }
-            AppView::Isolate if key.code == KeyCode::Enter => {
-                if self.data.isolation.is_some() {
-                    self.view = AppView::Verify;
-                } else if self.active_job.is_none()
-                    && matches!(
-                        self.data.replay_capability,
-                        ReplayCapability::Available { .. }
-                    )
-                {
-                    if let Some(req) = self.data.pending_isolation.clone() {
-                        let runner = Arc::new(crate::replay::docker::DockerRunner::new());
-                        let id = self.start_background_job(req, runner);
-                        self.set_toast(format!("Started restricted container replay job #{id}"));
+            AppView::Investigate => match key.code {
+                KeyCode::Enter if !is_repeat => self.set_view(AppView::Isolate),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.scroll_offset = (self.scroll_offset + 1).min(self.last_max_scroll.get());
+                }
+                KeyCode::PageUp => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.scroll_offset = (self.scroll_offset + 8).min(self.last_max_scroll.get());
+                }
+                _ => {}
+            },
+            AppView::Isolate => match key.code {
+                KeyCode::Enter if !is_repeat => {
+                    if self.data.isolation.is_some() {
+                        self.set_view(AppView::Verify);
+                    } else {
+                        self.trigger_isolate_run();
                     }
                 }
-            }
-            AppView::Verify if key.code == KeyCode::Enter => {
-                self.view = AppView::Export;
-            }
-            _ => {}
+                KeyCode::Char('r') if !is_repeat => {
+                    self.trigger_isolate_run();
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.scroll_offset = (self.scroll_offset + 1).min(self.last_max_scroll.get());
+                }
+                _ => {}
+            },
+            AppView::Verify => match key.code {
+                KeyCode::Enter if !is_repeat => self.set_view(AppView::Export),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.scroll_offset = (self.scroll_offset + 1).min(self.last_max_scroll.get());
+                }
+                _ => {}
+            },
+            _ => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.scroll_offset = (self.scroll_offset + 1).min(self.last_max_scroll.get());
+                }
+                KeyCode::PageUp => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.scroll_offset = (self.scroll_offset + 8).min(self.last_max_scroll.get());
+                }
+                KeyCode::Home => {
+                    self.scroll_offset = 0;
+                }
+                KeyCode::End => {
+                    self.scroll_offset = self.last_max_scroll.get();
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1101,16 +1339,16 @@ impl AppState {
                     let cmd = *cmd;
                     self.palette.open = false;
                     match cmd {
-                        "overview" => self.view = AppView::Overview,
-                        "start" => self.view = AppView::Start,
-                        "timeline" => self.view = AppView::Timeline,
-                        "investigate" => self.view = AppView::Investigate,
-                        "isolate" => self.view = AppView::Isolate,
-                        "verify" => self.view = AppView::Verify,
-                        "recall" => self.view = AppView::Recall,
-                        "review" => self.view = AppView::Review,
-                        "recovery" => self.view = AppView::Recovery,
-                        "export" => self.view = AppView::Export,
+                        "overview" => self.set_view(AppView::Overview),
+                        "start" => self.set_view(AppView::Start),
+                        "timeline" => self.set_view(AppView::Timeline),
+                        "investigate" => self.set_view(AppView::Investigate),
+                        "isolate" => self.set_view(AppView::Isolate),
+                        "verify" => self.set_view(AppView::Verify),
+                        "recall" => self.set_view(AppView::Recall),
+                        "review" => self.set_view(AppView::Review),
+                        "recovery" => self.set_view(AppView::Recovery),
+                        "export" => self.set_view(AppView::Export),
                         "theme" => self.open_theme_picker(),
                         "ambient" => self.ambient_mode = !self.ambient_mode,
                         "pause" => self.paused = !self.paused,

@@ -12,7 +12,7 @@ use crate::policy::sanitise_single_line;
 use crate::replay::ReplayCapability;
 use crate::scenes::braille::Rgb;
 use crate::scenes::{render_scene, theme_definition, ScenePalette, ThemeId};
-use crate::ui::state::{AppState, AppView, PALETTE_COMMANDS};
+use crate::ui::state::{AppState, AppView, DemoAction, PALETTE_COMMANDS};
 
 fn to_color(rgb: Rgb, no_color: bool) -> Color {
     if no_color {
@@ -42,6 +42,37 @@ fn base_style(fg: Rgb, bg: Rgb, no_color: bool) -> Style {
 
 fn safe(s: &str) -> String {
     sanitise_single_line(s)
+}
+
+fn disp_w(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+fn put_str(buf: &mut Buffer, max_x: u16, x: u16, y: u16, text: &str, style: Style) {
+    if y < buf.area.y || y >= buf.area.bottom() || x < buf.area.x || x >= max_x {
+        return;
+    }
+    let avail = max_x.min(buf.area.right()).saturating_sub(x) as usize;
+    if avail == 0 {
+        return;
+    }
+    buf.set_stringn(x, y, text, avail, style);
+}
+
+fn wrapped_rows(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let w = disp_w(text);
+    if w == 0 {
+        1
+    } else {
+        w.div_ceil(width)
+    }
+}
+
+fn line_display_width(line: &Line<'_>) -> usize {
+    line.spans.iter().map(|s| disp_w(s.content.as_ref())).sum()
 }
 
 fn progress_bar(used: usize, limit: usize, width: usize) -> String {
@@ -170,11 +201,13 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
     {
         let mut h = state.hits.borrow_mut();
         h.art_canvas = Rect::default();
+        h.right_panel = Rect::default();
         h.prev_theme = Rect::default();
         h.next_theme = Rect::default();
         h.swatches.clear();
         h.menu_rows.clear();
         h.demo_btn = Rect::default();
+        h.demo_action = DemoAction::None;
     }
 
     // Keep last column safe from terminal auto-wrap.
@@ -297,26 +330,32 @@ fn draw_splash(
             .saturating_sub(2 + inset_y.min(art_area.height / 4));
     if bx1 > bx0 + 10 && by1 > by0 + 4 {
         let br_style = fg_style(p.primary, nc);
-        buf.set_string(bx0, by0, "╭───", br_style);
-        buf.set_string(bx1.saturating_sub(3), by0, "───╮", br_style);
-        buf.set_string(bx0, by1, "╰───", br_style);
-        buf.set_string(bx1.saturating_sub(3), by1, "───╯", br_style);
+        let right = art_area.right();
+        put_str(buf, right, bx0, by0, "╭───", br_style);
+        put_str(buf, right, bx1.saturating_sub(3), by0, "───╮", br_style);
+        put_str(buf, right, bx0, by1, "╰───", br_style);
+        put_str(buf, right, bx1.saturating_sub(3), by1, "───╯", br_style);
     }
 
     // Top telemetry strip (subtle local-first badge + active scene tag).
     if progress > 0.14 && art_area.width >= 48 {
+        let right = art_area.right();
         let left_tag = " INIT  local · no cloud · read-only working tree ";
         let right_tag = format!(" [ {} · {}/10 ] ", def.name.to_uppercase(), idx_1);
-        buf.set_stringn(
+        let rw = disp_w(&right_tag) as u16;
+        let rx = bx1.saturating_sub(rw + 2);
+        put_str(
+            buf,
+            rx.max(bx0 + 2),
             bx0 + 2,
             by0,
             left_tag,
-            art_area.width.saturating_sub(20) as usize,
             base_style(p.muted, p.bg, nc),
         );
-        let rx = bx1.saturating_sub(right_tag.len() as u16 + 2);
-        if rx > bx0 + left_tag.len() as u16 / 2 {
-            buf.set_string(
+        if rx > bx0 + 12 {
+            put_str(
+                buf,
+                right,
                 rx,
                 by0,
                 &right_tag,
@@ -370,6 +409,9 @@ fn draw_splash(
         );
 
         let b = frame.buffer_mut();
+        let card_inner_x = card.x + 1;
+        let card_inner_right = card.right().saturating_sub(1);
+        let card_inner_w = card_inner_right.saturating_sub(card_inner_x);
         if use_banner {
             let max_chars = SPLASH_BANNER[0].chars().count();
             for (row_idx, line_text) in SPLASH_BANNER.iter().enumerate() {
@@ -393,8 +435,11 @@ fn draw_splash(
                 } else {
                     p.secondary
                 };
-                let lx = card.x + card.width.saturating_sub(37) / 2;
-                b.set_string(
+                let lw = disp_w(&rendered) as u16;
+                let lx = card_inner_x + card_inner_w.saturating_sub(lw) / 2;
+                put_str(
+                    b,
+                    card_inner_right,
                     lx,
                     card.y + 1 + row_idx as u16,
                     &rendered,
@@ -403,15 +448,25 @@ fn draw_splash(
             }
             if progress > 0.62 {
                 let promise = "Find the exact file that fixed your bug.";
-                let px = card.x + card.width.saturating_sub(promise.len() as u16) / 2;
-                b.set_string(px, card.y + 5, promise, fg_style(p.text, nc));
+                let pw = disp_w(promise) as u16;
+                let px = card_inner_x + card_inner_w.saturating_sub(pw) / 2;
+                put_str(
+                    b,
+                    card_inner_right,
+                    px,
+                    card.y + 5,
+                    promise,
+                    fg_style(p.text, nc),
+                );
             }
             if progress > 0.78 {
                 let steps = "1 Record bug  →  2 Record fix  →  3 Prove";
-                let sw = unicode_width::UnicodeWidthStr::width(steps) as u16;
-                let sx = card.x + card.width.saturating_sub(sw) / 2;
-                b.set_string(
-                    sx.max(card.x + 1),
+                let sw = disp_w(steps) as u16;
+                let sx = card_inner_x + card_inner_w.saturating_sub(sw) / 2;
+                put_str(
+                    b,
+                    card_inner_right,
+                    sx,
                     card.y + 6,
                     steps,
                     fg_style(p.verified, nc),
@@ -419,16 +474,27 @@ fn draw_splash(
             }
         } else {
             let title = "◉ AFTERMATH";
-            let tx = card.x + card.width.saturating_sub(title.len() as u16) / 2;
-            b.set_string(
+            let tw = disp_w(title) as u16;
+            let tx = card_inner_x + card_inner_w.saturating_sub(tw) / 2;
+            put_str(
+                b,
+                card_inner_right,
                 tx,
                 card.y + 1,
                 title,
                 fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
             );
             let sub = "Find the file that fixed it";
-            let sx = card.x + card.width.saturating_sub(sub.len() as u16) / 2;
-            b.set_string(sx, card.y + 3, sub, fg_style(p.muted, nc));
+            let sw = disp_w(sub) as u16;
+            let sx = card_inner_x + card_inner_w.saturating_sub(sw) / 2;
+            put_str(
+                b,
+                card_inner_right,
+                sx,
+                card.y + 3,
+                sub,
+                fg_style(p.muted, nc),
+            );
         }
     }
 
@@ -443,11 +509,16 @@ fn draw_splash(
     );
     let y_bar = area.y + area.height.saturating_sub(1);
     let bf = frame.buffer_mut();
-    bf.set_string(area.x + 2, y_bar, &bar, fg_style(p.primary, nc));
-    let skip = "[Any key] Skip  ·  [Shift+R] Replay anytime";
-    let x_skip = area.x + area.width.saturating_sub(skip.len() as u16 + 2);
+    let max_x = area.right().saturating_sub(1);
+    put_str(bf, max_x, area.x + 2, y_bar, &bar, fg_style(p.primary, nc));
+    let skip = if area.width >= 76 {
+        "[Any key] Skip  ·  [Shift+R] Replay anytime"
+    } else {
+        "[Any key] Skip"
+    };
+    let x_skip = max_x.saturating_sub(disp_w(skip) as u16 + 1);
     if x_skip > area.x + 3 + bar_w as u16 {
-        bf.set_string(x_skip, y_bar, skip, fg_style(p.muted, nc));
+        put_str(bf, max_x, x_skip, y_bar, skip, fg_style(p.muted, nc));
     }
 }
 
@@ -512,6 +583,8 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let nc = state.no_color;
     let state_word = if state.active_job.is_some() {
         "REPLAYING"
+    } else if state.active_demo.is_some() {
+        "DEMO SETUP"
     } else if state
         .data
         .session
@@ -524,23 +597,36 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     };
     let state_col = match state_word {
         "RECORDING" => p.failure,
-        "REPLAYING" => p.primary,
+        "REPLAYING" | "DEMO SETUP" => p.primary,
         _ => p.muted,
     };
     let runner_chip = match &state.data.replay_capability {
-        ReplayCapability::Available { .. } => (" DOCKER READY ", p.verified),
-        ReplayCapability::Unavailable { .. } => (" REVIEW-ONLY ", p.muted),
+        ReplayCapability::Available { .. } => {
+            if area.width < 92 {
+                (" DOCKER ", p.verified)
+            } else {
+                (" DOCKER READY ", p.verified)
+            }
+        }
+        ReplayCapability::Unavailable { .. } => {
+            if area.width < 92 {
+                (" BROWSE ", p.muted)
+            } else {
+                (" REVIEW-ONLY ", p.muted)
+            }
+        }
     };
 
+    let sep = if area.width < 92 { " │ " } else { "  │  " };
     let mut spans = vec![
         Span::styled(" ◉ ", fg_style(p.primary, nc).add_modifier(Modifier::BOLD)),
         Span::styled(
             "AFTERMATH",
             fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  │  ", fg_style(p.border, nc)),
+        Span::styled(sep, fg_style(p.border, nc)),
         Span::styled(safe(&state.data.project_alias), fg_style(p.text, nc)),
-        Span::styled("  ", Style::default()),
+        Span::styled(" ", Style::default()),
         Span::styled(
             format!(" {state_word} "),
             if nc {
@@ -552,21 +638,19 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     .add_modifier(Modifier::BOLD)
             },
         ),
-        Span::styled("  ", Style::default()),
         Span::styled(runner_chip.0, fg_style(runner_chip.1, nc)),
-        Span::styled("  │  ", fg_style(p.border, nc)),
-        Span::styled(def.name.to_uppercase(), fg_style(p.primary, nc)),
     ];
-    if state_word == "RECORDING" {
+    if area.width >= 90 {
+        spans.push(Span::styled(sep, fg_style(p.border, nc)));
+        spans.push(Span::styled(
+            def.name.to_uppercase(),
+            fg_style(p.primary, nc),
+        ));
+    }
+    if state_word == "RECORDING" && area.width >= 100 {
         spans.push(Span::styled(
             "   Stop: `aftermath stop`",
             fg_style(p.failure, nc),
-        ));
-    }
-    if let Some((toast, _)) = &state.toast {
-        spans.push(Span::styled(
-            format!("   {}", safe(toast)),
-            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
         ));
     }
     let bar = Paragraph::new(Line::from(spans)).style(base_style(p.text, p.surface, nc));
@@ -655,25 +739,30 @@ fn draw_scene_panel(
 
     // Interactive clickable theme rail: ◀  1 2 3 4 5 6 7 8 9 0  ▶
     let rail_y = div_y + 1;
+    let inner_right = inner.right();
     let mut cx = inner.x + 1;
     let prev_rect = Rect {
         x: cx,
         y: rail_y,
-        width: 3.min(inner.width.saturating_sub(1)),
+        width: 3.min(inner_right.saturating_sub(cx)),
         height: 1,
     };
-    frame.buffer_mut().set_string(
-        cx,
-        rail_y,
-        " ◀ ",
-        fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-    );
+    if rail_y < inner.bottom() {
+        put_str(
+            frame.buffer_mut(),
+            inner_right,
+            cx,
+            rail_y,
+            " ◀ ",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        );
+    }
     cx += 3;
 
     let swatch_w = if inner.width >= 44 { 3u16 } else { 2u16 };
     let mut swatch_hits = Vec::with_capacity(10);
     for (i, tid) in ThemeId::ALL.iter().enumerate() {
-        if cx + swatch_w + 3 > inner.x + inner.width {
+        if cx + swatch_w + 3 > inner_right || rail_y >= inner.bottom() {
             break;
         }
         let td = theme_definition(*tid);
@@ -700,7 +789,7 @@ fn draw_scene_panel(
         } else {
             fg_style(td.palette.primary, nc)
         };
-        frame.buffer_mut().set_string(cx, rail_y, &label, style);
+        put_str(frame.buffer_mut(), inner_right, cx, rail_y, &label, style);
         swatch_hits.push((
             Rect {
                 x: cx,
@@ -716,11 +805,13 @@ fn draw_scene_panel(
     let next_rect = Rect {
         x: cx,
         y: rail_y,
-        width: 3.min((inner.x + inner.width).saturating_sub(cx)),
+        width: 3.min(inner_right.saturating_sub(cx)),
         height: 1,
     };
-    if next_rect.width >= 2 {
-        frame.buffer_mut().set_string(
+    if next_rect.width >= 2 && rail_y < inner.bottom() {
+        put_str(
+            frame.buffer_mut(),
+            inner_right,
             cx,
             rail_y,
             " ▶ ",
@@ -736,18 +827,21 @@ fn draw_scene_panel(
     }
 
     let hint_y = rail_y + 1;
-    let caption = if inner.width >= 48 {
-        " Click/1-0: theme · drag/wheel: scrub · Space: pulse"
-    } else {
-        " 1-0/‹› theme · Space pulse"
-    };
-    frame.buffer_mut().set_stringn(
-        inner.x,
-        hint_y,
-        caption,
-        inner.width as usize,
-        fg_style(p.muted, nc),
-    );
+    if hint_y < inner.bottom() {
+        let caption = if inner.width >= 48 {
+            " Click/1-0: theme · drag/wheel: scrub · Space: pulse"
+        } else {
+            " 1-0/‹› theme · Space pulse"
+        };
+        put_str(
+            frame.buffer_mut(),
+            inner_right,
+            inner.x,
+            hint_y,
+            caption,
+            fg_style(p.muted, nc),
+        );
+    }
 }
 
 fn blit_scene_grid(
@@ -785,25 +879,29 @@ fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     } else {
         p.border
     };
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" {} ", state.view.label()),
-            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(fg_style(border_col, nc))
-        .padding(Padding::new(2, 2, 1, 1))
-        .style(base_style(p.text, p.surface, nc));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width < 10 || inner.height < 4 {
-        return;
-    }
+    let pad = if area.height < 24 || area.width < 46 {
+        Padding::new(1, 1, 0, 0)
+    } else {
+        Padding::new(2, 2, 1, 1)
+    };
+    state.hits.borrow_mut().right_panel = area;
 
     if state.view == AppView::Overview {
-        draw_overview_dashboard(frame, inner, state, p, nc);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" {} ", state.view.label()),
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(fg_style(border_col, nc))
+            .padding(pad)
+            .style(base_style(p.text, p.surface, nc));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width >= 10 && inner.height >= 4 {
+            draw_overview_dashboard(frame, inner, state, p, nc);
+        }
         return;
     }
 
@@ -816,20 +914,75 @@ fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         lines.push(Line::from(""));
     }
 
+    let est_inner_w = area.width.saturating_sub(if pad.left == 1 { 4 } else { 6 }) as usize;
     match state.view {
         AppView::Overview => {}
         AppView::Start => build_start_lines(&mut lines, state, p, nc),
-        AppView::Timeline => build_timeline_lines(&mut lines, state, p, nc, inner.width as usize),
+        AppView::Timeline => build_timeline_lines(&mut lines, state, p, nc, est_inner_w),
         AppView::Investigate => build_investigate_lines(&mut lines, state, p, nc),
-        AppView::Isolate => build_isolate_lines(&mut lines, state, p, nc, inner.width as usize),
-        AppView::Verify => build_verify_lines(&mut lines, state, p, nc, inner.width as usize),
+        AppView::Isolate => build_isolate_lines(&mut lines, state, p, nc, est_inner_w),
+        AppView::Verify => build_verify_lines(&mut lines, state, p, nc, est_inner_w),
         AppView::Recall => build_recall_lines(&mut lines, state, p, nc),
         AppView::Review => build_review_lines(&mut lines, state, p, nc),
         AppView::Recovery => build_recovery_lines(&mut lines, state, p, nc),
         AppView::Export => build_export_lines(&mut lines, state, p, nc),
     }
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let inner_h = area.height.saturating_sub(2 + pad.top + pad.bottom).max(1) as usize;
+    let total_visual_lines: usize = lines
+        .iter()
+        .map(|l| line_display_width(l).max(1).div_ceil(est_inner_w.max(1)))
+        .sum();
+    let max_scroll = total_visual_lines.saturating_sub(inner_h);
+    state.last_max_scroll.set(max_scroll);
+
+    let scroll = if state.view == AppView::Timeline {
+        let event_row_approx = 4 + state.selected_event_idx;
+        if event_row_approx < state.scroll_offset {
+            event_row_approx.min(max_scroll)
+        } else if event_row_approx >= state.scroll_offset + inner_h {
+            (event_row_approx + 1)
+                .saturating_sub(inner_h)
+                .min(max_scroll)
+        } else {
+            state.scroll_offset.min(max_scroll)
+        }
+    } else {
+        state.scroll_offset.min(max_scroll)
+    };
+
+    let title = if max_scroll > 0 {
+        format!(
+            " {} · ↑/↓ scroll ({}/{}) ",
+            state.view.label(),
+            scroll + 1,
+            max_scroll + 1
+        )
+    } else {
+        format!(" {} ", state.view.label())
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(fg_style(border_col, nc))
+        .padding(pad)
+        .style(base_style(p.text, p.surface, nc));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll as u16, 0)),
+        inner,
+    );
 }
 
 fn draw_overview_dashboard(
@@ -849,38 +1002,103 @@ fn draw_overview_dashboard(
     let has_iso = state.data.isolation.is_some();
     let step1_done = has_session && has_fail && has_pass;
     let step2_done = has_iso;
+    let compact = inner.height < 24;
+
+    let (next_msg, action_line, btn_action) = if let Some(demo) = &state.active_demo {
+        (
+            demo.status_line.as_str(),
+            " Running real temp demo... ",
+            DemoAction::None,
+        )
+    } else if !has_session {
+        (
+            "New here? Try a real 1-min demo bug (safe temp repo).",
+            " [d] Try 1-min demo ",
+            DemoAction::RunDemo,
+        )
+    } else if state
+        .data
+        .session
+        .as_ref()
+        .is_some_and(|s| s.state == "RECORDING")
+        && !has_fail
+    {
+        (
+            "Recording active! Run `aftermath run --check <name>`.",
+            " Waiting for failing check ",
+            DemoAction::None,
+        )
+    } else if has_fail && !has_pass {
+        (
+            "Bug captured! Fix it, run checkpoint, re-run check, then stop.",
+            " CLI: checkpoint -> run -> stop ",
+            DemoAction::None,
+        )
+    } else if step1_done && !step2_done {
+        (
+            "Bug and fix captured! Ready to test smaller edits inside Docker.",
+            " [i] Find culprit now ",
+            DemoAction::OpenIsolate,
+        )
+    } else if let Some(iso) = &state.data.isolation {
+        (
+            friendly_evidence(iso.evidence.as_str()),
+            " [e] Export clean report ",
+            DemoAction::OpenExport,
+        )
+    } else {
+        (
+            "Browse Timeline or press [d] for a fresh real demo.",
+            " [d] Try 1-min demo ",
+            DemoAction::RunDemo,
+        )
+    };
+
+    let card_inner_w = inner.width.saturating_sub(4) as usize;
+    let msg_rows = wrapped_rows(next_msg, card_inner_w).min(if compact { 2 } else { 3 });
+    let next_h: u16 = if compact {
+        (2 + msg_rows + 1).min(5) as u16
+    } else {
+        (2 + msg_rows + 2).min(7) as u16
+    };
+    let hdr_h: u16 = if compact { 2 } else { 3 };
+    let foot_h: u16 = if compact { 2 } else { 3 };
 
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(6),
-            Constraint::Min(12),
-            Constraint::Length(3),
+            Constraint::Length(hdr_h),
+            Constraint::Length(next_h),
+            Constraint::Min(6),
+            Constraint::Length(foot_h),
         ])
         .split(inner);
 
     // 1. Friendly 3-step progress bar so anyone understands AFTERMATH in 2 seconds.
     let s1 = if step1_done {
-        "✓ 1 Save bug & fix"
+        "✓ 1 Bug & fix"
     } else {
-        "● 1 Save bug & fix"
+        "● 1 Bug & fix"
     };
     let s2 = if step2_done {
-        "✓ 2 Find culprit"
+        "✓ 2 Culprit"
     } else if step1_done {
-        "● 2 Find culprit"
+        "● 2 Culprit"
     } else {
-        "○ 2 Find culprit"
+        "○ 2 Culprit"
     };
     let s3 = if step2_done {
-        "● 3 Share proof"
+        "● 3 Share"
     } else {
-        "○ 3 Share proof"
+        "○ 3 Share"
     };
-    let hdr = vec![
+    let mut hdr = vec![
         Line::from(Span::styled(
-            "Find the exact file that fixed your bug — safe & local.",
+            if inner.width < 46 {
+                "Find the exact file that fixed it."
+            } else {
+                "Find the exact file that fixed your bug — safe & local."
+            },
             fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
         )),
         Line::from(vec![
@@ -888,7 +1106,7 @@ fn draw_overview_dashboard(
                 s1,
                 fg_style(if step1_done { p.verified } else { p.primary }, nc),
             ),
-            Span::styled("  →  ", fg_style(p.muted, nc)),
+            Span::styled(" → ", fg_style(p.muted, nc)),
             Span::styled(
                 s2,
                 fg_style(
@@ -902,20 +1120,22 @@ fn draw_overview_dashboard(
                     nc,
                 ),
             ),
-            Span::styled("  →  ", fg_style(p.muted, nc)),
+            Span::styled(" → ", fg_style(p.muted, nc)),
             Span::styled(
                 s3,
                 fg_style(if step2_done { p.primary } else { p.muted }, nc),
             ),
         ]),
-        Line::from(Span::styled(
+    ];
+    if !compact {
+        hdr.push(Line::from(Span::styled(
             "─".repeat(sections[0].width as usize),
             fg_style(p.border, nc),
-        )),
-    ];
+        )));
+    }
     frame.render_widget(Paragraph::new(hdr), sections[0]);
 
-    // 2. Plain-English "Start Here / Next Step" card with clickable 1-min Demo button!
+    // 2. Plain-English "What to do next" card with accurate dynamic button hitbox!
     let next_block = Block::default()
         .title(Span::styled(
             " What to do next ",
@@ -936,73 +1156,63 @@ fn draw_overview_dashboard(
     let next_inner = next_block.inner(sections[1]);
     frame.render_widget(next_block, sections[1]);
 
-    let (next_msg, action_line) = if !has_session {
-        (
-            "New here? Try a real 1-min demo bug (safe temp repo).",
-            " [d] Try 1-min demo ",
-        )
-    } else if state
-        .data
-        .session
-        .as_ref()
-        .is_some_and(|s| s.state == "RECORDING")
-        && !has_fail
-    {
-        (
-            "Recording active! Run your failing test with `aftermath run --check <name>`.",
-            " Waiting for first failing check ",
-        )
-    } else if has_fail && !has_pass {
-        (
-            "Bug captured! Fix it in your editor, save a snapshot, and re-run the check.",
-            " CLI: aftermath checkpoint -> run -> stop ",
-        )
-    } else if step1_done && !step2_done {
-        (
-            "Bug and fix captured! Ready to test smaller edits inside Docker.",
-            " [i] Find culprit now  (locked-down Docker container) ",
-        )
-    } else if let Some(iso) = &state.data.isolation {
-        (
-            friendly_evidence(iso.evidence.as_str()),
-            " [e] Preview clean shareable report  ·  [d] Reload demo ",
-        )
+    let btn_row_offset: u16 = if compact {
+        msg_rows.min(next_inner.height.saturating_sub(1) as usize) as u16
     } else {
-        (
-            "Browse your snapshots in Timeline, or press [d] for a fresh demo.",
-            " [d] Try 1-min demo  ·  [?] Full guide ",
-        )
+        (msg_rows + 1).min(next_inner.height.saturating_sub(1) as usize) as u16
     };
-
-    let next_lines = vec![
-        Line::from(Span::styled(next_msg, fg_style(p.text, nc))),
-        Line::from(""),
-        Line::from(Span::styled(
-            action_line,
-            if !nc {
-                Style::default()
-                    .fg(to_color(p.bg, false))
-                    .bg(to_color(p.verified, false))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            },
-        )),
-    ];
+    let btn_style = if !nc {
+        Style::default()
+            .fg(to_color(p.bg, false))
+            .bg(to_color(
+                if btn_action == DemoAction::None {
+                    p.primary
+                } else {
+                    p.verified
+                },
+                false,
+            ))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    };
+    let msg_rect = Rect {
+        x: next_inner.x,
+        y: next_inner.y,
+        width: next_inner.width,
+        height: btn_row_offset.max(1).min(next_inner.height),
+    };
     frame.render_widget(
-        Paragraph::new(next_lines).wrap(Wrap { trim: true }),
-        next_inner,
+        Paragraph::new(Line::from(Span::styled(next_msg, fg_style(p.text, nc))))
+            .wrap(Wrap { trim: true }),
+        msg_rect,
     );
-    if !has_session || !step2_done {
-        state.hits.borrow_mut().demo_btn = Rect {
+    let btn_y = next_inner.y + btn_row_offset;
+    if btn_y < next_inner.bottom() {
+        let btn_rect = Rect {
             x: next_inner.x,
-            y: next_inner.y + 2,
-            width: 24.min(next_inner.width),
+            y: btn_y,
+            width: next_inner.width,
             height: 1,
         };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(action_line, btn_style))),
+            btn_rect,
+        );
+        if btn_action != DemoAction::None {
+            let mut hits = state.hits.borrow_mut();
+            hits.demo_btn = Rect {
+                x: next_inner.x,
+                y: btn_y,
+                width: (disp_w(action_line) as u16).min(next_inner.width),
+                height: 1,
+            };
+            hits.demo_action = btn_action;
+        }
     }
 
-    // 3. Styled plain-English menu (spec names preserved + clear step tag & description)
+    // 3. Styled plain-English menu (1-line rows in compact 80x24 so ALL 6 options fit!)
+    let two_line_rows = sections[2].height >= (AppView::MENU.len() as u16) * 2;
     let mut menu_lines = Vec::new();
     for (idx, item) in AppView::MENU.iter().enumerate() {
         let sel = idx == state.menu_idx;
@@ -1015,11 +1225,11 @@ fn draw_overview_dashboard(
         let title_line = Line::from(vec![
             Span::styled(bar, fg_style(p.primary, nc).bg(row_bg)),
             Span::styled(
-                format!("{:02}  ", idx + 1),
+                format!("{:02} ", idx + 1),
                 fg_style(if sel { p.primary } else { p.muted }, nc).bg(row_bg),
             ),
             Span::styled(
-                format!("{:<15}", item.label()),
+                format!("{:<14}", item.label()),
                 fg_style(if sel { p.highlight } else { p.text }, nc)
                     .bg(row_bg)
                     .add_modifier(if sel {
@@ -1029,35 +1239,41 @@ fn draw_overview_dashboard(
                     }),
             ),
             Span::styled(
-                format!("{:<9}", view_step_tag(*item)),
+                format!("{:<8}", view_step_tag(*item)),
                 fg_style(p.muted, nc).bg(row_bg),
             ),
             Span::styled(
-                if sel { " ↵ Open" } else { "" },
+                if sel && sections[2].width >= 34 {
+                    "↵"
+                } else {
+                    ""
+                },
                 fg_style(p.verified, nc).bg(row_bg),
             ),
         ]);
-        let desc_line = Line::from(vec![
-            Span::styled(
-                if sel { "▌     " } else { "      " },
-                fg_style(p.primary, nc).bg(row_bg),
-            ),
-            Span::styled(view_description(*item), fg_style(p.muted, nc).bg(row_bg)),
-        ]);
         menu_lines.push(title_line);
-        menu_lines.push(desc_line);
+        if two_line_rows {
+            menu_lines.push(Line::from(vec![
+                Span::styled(
+                    if sel { "▌    " } else { "     " },
+                    fg_style(p.primary, nc).bg(row_bg),
+                ),
+                Span::styled(view_description(*item), fg_style(p.muted, nc).bg(row_bg)),
+            ]));
+        }
     }
+    let row_step: u16 = if two_line_rows { 2 } else { 1 };
     {
         let mut hits = state.hits.borrow_mut();
         for idx in 0..AppView::MENU.len() {
-            let y = sections[2].y + (idx as u16) * 2;
-            if y < sections[2].y + sections[2].height {
+            let y = sections[2].y + (idx as u16) * row_step;
+            if y < sections[2].bottom() {
                 hits.menu_rows.push((
                     Rect {
                         x: sections[2].x,
                         y,
                         width: sections[2].width,
-                        height: 2.min((sections[2].y + sections[2].height).saturating_sub(y)),
+                        height: row_step.min(sections[2].bottom().saturating_sub(y)),
                     },
                     idx,
                 ));
@@ -1066,31 +1282,32 @@ fn draw_overview_dashboard(
     }
     frame.render_widget(Paragraph::new(menu_lines), sections[2]);
 
-    // 4. Compact status strip (last run + Docker readiness + splash replay hint)
+    // 4. Compact status strip
     let runner_short = match &state.data.replay_capability {
         ReplayCapability::Available { .. } => "Docker ready",
-        ReplayCapability::Unavailable { .. } => "Docker offline (browse mode)",
+        ReplayCapability::Unavailable { .. } => "Docker offline",
     };
     let last_short = state
         .data
         .runs
         .last()
-        .map(|r| format!("Last check: {} ({})", safe(&r.check_name), r.verdict))
-        .unwrap_or_else(|| "No checks recorded yet".to_string());
-    let strip = vec![
-        Line::from(Span::styled(
+        .map(|r| format!("Last: {} ({})", safe(&r.check_name), r.verdict))
+        .unwrap_or_else(|| "No checks yet".to_string());
+    let mut strip = Vec::new();
+    if !compact {
+        strip.push(Line::from(Span::styled(
             "─".repeat(sections[3].width as usize),
             fg_style(p.border, nc),
-        )),
-        Line::from(Span::styled(
-            format!("{last_short}  ·  {runner_short}"),
-            fg_style(p.muted, nc),
-        )),
-        Line::from(Span::styled(
-            "[d] Demo · [i] Culprit · [e] Export · [R] Splash · [?] Guide",
-            fg_style(p.primary, nc),
-        )),
-    ];
+        )));
+    }
+    strip.push(Line::from(Span::styled(
+        format!("{last_short} · {runner_short}"),
+        fg_style(p.muted, nc),
+    )));
+    strip.push(Line::from(Span::styled(
+        "[d] Demo · [i] Culprit · [e] Export · [R] Splash",
+        fg_style(p.primary, nc),
+    )));
     frame.render_widget(Paragraph::new(strip), sections[3]);
 }
 
@@ -1122,7 +1339,7 @@ fn build_start_lines<'a>(
         ),
         fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
     )));
-    for path in state.data.scope_included.iter().take(12) {
+    for path in &state.data.scope_included {
         lines.push(Line::from(Span::styled(
             format!("  + {}", safe(path)),
             fg_style(p.text, nc),
@@ -1134,7 +1351,7 @@ fn build_start_lines<'a>(
             format!("Excluded by policy ({}):", state.data.scope_omitted.len()),
             fg_style(p.failure, nc).add_modifier(Modifier::BOLD),
         )));
-        for (path, reason) in state.data.scope_omitted.iter().take(8) {
+        for (path, reason) in &state.data.scope_omitted {
             lines.push(Line::from(Span::styled(
                 format!("  - {} ({})", safe(path), safe(reason)),
                 fg_style(p.muted, nc),
@@ -1447,6 +1664,11 @@ fn build_isolate_lines<'a>(
                 fg_style(p.muted, nc),
             ),
         ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "[Enter] Open Verify proof  ·  [r] Re-run in Docker  ·  [e] Export",
+            fg_style(p.primary, nc),
+        )));
     } else if state.data.pending_isolation.is_some()
         && matches!(
             state.data.replay_capability,
@@ -1569,7 +1791,7 @@ fn build_recall_lines<'a>(
         ));
         return;
     }
-    for r in items.iter().take(12) {
+    for r in &items {
         lines.push(Line::from(Span::styled(
             format!(
                 "{} · {} · {} · {} · {}",
@@ -1690,7 +1912,7 @@ fn build_export_lines<'a>(
         fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
-    for l in state.data.export_markdown.lines().take(24) {
+    for l in state.data.export_markdown.lines() {
         lines.push(Line::from(safe(l)));
     }
 }
@@ -1698,7 +1920,72 @@ fn build_export_lines<'a>(
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let p = &theme_definition(state.active_theme_id()).palette;
     let nc = state.no_color;
-    let spans = if state.view == AppView::Overview {
+    // Active toast or demo progress always gets full-width footer visibility (never clipped at 80 cols).
+    if let Some((toast, _)) = &state.toast {
+        let style = if nc {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(to_color(p.bg, false))
+                .bg(to_color(p.verified, false))
+                .add_modifier(Modifier::BOLD)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {} ", safe(toast)),
+                style,
+            )))
+            .style(base_style(p.bg, p.verified, nc)),
+            area,
+        );
+        return;
+    }
+    if let Some(demo) = &state.active_demo {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}  [Esc] Cancel ", safe(&demo.status_line)),
+                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+            )))
+            .style(base_style(p.text, p.surface, nc)),
+            area,
+        );
+        return;
+    }
+    let spans = if area.width < 88 {
+        if state.view == AppView::Overview {
+            vec![
+                Span::styled(" [↑↓]", fg_style(p.primary, nc)),
+                Span::styled(" Move ", fg_style(p.muted, nc)),
+                Span::styled("[↵]", fg_style(p.primary, nc)),
+                Span::styled(" Open ", fg_style(p.muted, nc)),
+                Span::styled("[d]", fg_style(p.primary, nc)),
+                Span::styled(" Demo ", fg_style(p.muted, nc)),
+                Span::styled("[1-0]", fg_style(p.primary, nc)),
+                Span::styled(" Theme ", fg_style(p.muted, nc)),
+                Span::styled("[R]", fg_style(p.primary, nc)),
+                Span::styled(" Splash ", fg_style(p.muted, nc)),
+                Span::styled("[?]", fg_style(p.primary, nc)),
+                Span::styled(" Help ", fg_style(p.muted, nc)),
+                Span::styled("[q]", fg_style(p.primary, nc)),
+                Span::styled(" Quit", fg_style(p.muted, nc)),
+            ]
+        } else {
+            vec![
+                Span::styled(" [Esc]", fg_style(p.primary, nc)),
+                Span::styled(" Back ", fg_style(p.muted, nc)),
+                Span::styled("[↑↓]", fg_style(p.primary, nc)),
+                Span::styled(" Scroll ", fg_style(p.muted, nc)),
+                Span::styled("[Tab]", fg_style(p.primary, nc)),
+                Span::styled(" Pane ", fg_style(p.muted, nc)),
+                Span::styled("[1-0]", fg_style(p.primary, nc)),
+                Span::styled(" Theme ", fg_style(p.muted, nc)),
+                Span::styled("[i]", fg_style(p.primary, nc)),
+                Span::styled(" Isolate ", fg_style(p.muted, nc)),
+                Span::styled("[q]", fg_style(p.primary, nc)),
+                Span::styled(" Quit", fg_style(p.muted, nc)),
+            ]
+        }
+    } else if state.view == AppView::Overview {
         vec![
             Span::styled(" [↑/↓]", fg_style(p.primary, nc)),
             Span::styled(" Move  ", fg_style(p.muted, nc)),
@@ -1768,9 +2055,10 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             height: area.height.saturating_sub(4).max(16),
         }
     } else {
-        centered_rect(92, 86, area)
+        centered_rect(94, 92, area)
     };
     frame.render_widget(Clear, modal);
+    let compact = modal.height < 26;
 
     let block = Block::default()
         .title(Span::styled(
@@ -1780,7 +2068,11 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(fg_style(p.primary, nc))
-        .padding(Padding::new(2, 2, 1, 1))
+        .padding(if compact {
+            Padding::new(1, 1, 0, 0)
+        } else {
+            Padding::new(2, 2, 1, 1)
+        })
         .style(base_style(p.text, p.surface, nc));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
@@ -1835,7 +2127,7 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             ),
             Span::styled(saved_mark, fg_style(p.verified, nc).bg(row_bg)),
         ]));
-        if sel {
+        if sel && !compact {
             lines.push(Line::from(Span::styled(
                 format!("      {}", def.tagline),
                 fg_style(p.muted, nc).bg(row_bg),
@@ -1843,7 +2135,9 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         }
     }
 
-    lines.push(Line::from(""));
+    if !compact {
+        lines.push(Line::from(""));
+    }
     let cfg = &state.picker.preview_config;
     lines.push(Line::from(Span::styled(
         format!(
@@ -1870,7 +2164,9 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             )));
         }
     }
-    lines.push(Line::from(""));
+    if !compact {
+        lines.push(Line::from(""));
+    }
     lines.push(Line::from(Span::styled(
         "↑/↓ j/k Preview · Enter Save · Esc Cancel · Ctrl+O TOML",
         fg_style(p.muted, nc),
@@ -2170,5 +2466,204 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         }));
         assert_eq!(state.view, AppView::Timeline);
+    }
+
+    #[test]
+    fn windows_key_release_and_repeat_do_not_double_fire() {
+        use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+
+        let press_and_release = |code: KeyCode| {
+            [
+                KeyEvent {
+                    code,
+                    modifiers: KeyModifiers::NONE,
+                    kind: KeyEventKind::Press,
+                    state: KeyEventState::NONE,
+                },
+                KeyEvent {
+                    code,
+                    modifiers: KeyModifiers::NONE,
+                    kind: KeyEventKind::Release,
+                    state: KeyEventState::NONE,
+                },
+            ]
+        };
+
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        let mut state = AppState::new(
+            dirs,
+            AppearanceConfig::default(),
+            None,
+            None,
+            false,
+            AppView::Overview,
+            true,
+            LoadedWorkspaceData::default(),
+        );
+        // Enter on splash (Press + Release) skips splash and stays on Overview.
+        for ev in press_and_release(KeyCode::Enter) {
+            state.handle_key(ev);
+        }
+        assert!(state.splash_started_at.is_none());
+        assert_eq!(state.view, AppView::Overview);
+
+        // Shift+R (Press + Release) replays splash without immediately dismissing it.
+        for ev in press_and_release(KeyCode::Char('R')) {
+            state.handle_key(ev);
+        }
+        assert!(state.splash_started_at.is_some());
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(state.splash_started_at.is_none());
+
+        // Down moves exactly 1 item; p pauses once; ] cycles exactly 1 theme.
+        for ev in press_and_release(KeyCode::Down) {
+            state.handle_key(ev);
+        }
+        assert_eq!(state.menu_idx, 1);
+
+        for ev in press_and_release(KeyCode::Char('p')) {
+            state.handle_key(ev);
+        }
+        assert!(state.paused);
+
+        for ev in press_and_release(KeyCode::Char(']')) {
+            state.handle_key(ev);
+        }
+        assert_eq!(state.active_theme_id(), ThemeId::Supernova);
+
+        // Repeat on toggle 'p' must NOT flip paused state back.
+        state.handle_key(KeyEvent {
+            code: KeyCode::Char('p'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: KeyEventState::NONE,
+        });
+        assert!(state.paused);
+
+        // 'a' enters ambient once; 't' opens picker once.
+        for ev in press_and_release(KeyCode::Char('a')) {
+            state.handle_key(ev);
+        }
+        assert!(state.ambient_mode);
+        for ev in press_and_release(KeyCode::Char('a')) {
+            state.handle_key(ev);
+        }
+        assert!(!state.ambient_mode);
+    }
+
+    #[test]
+    fn compact_overview_shows_all_six_rows_and_matches_card_action() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        let mut data = LoadedWorkspaceData::default();
+        let s = crate::store::SessionRecord {
+            id: "s-1".into(),
+            root_id: "r-1".into(),
+            root_path: tmp.path().to_string_lossy().into_owned(),
+            project_alias: "demo".into(),
+            label: "demo".into(),
+            mode: "explicit".into(),
+            state: "STOPPED".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            stopped_at: Some("2026-01-01T00:01:00Z".into()),
+            include_patterns: vec![],
+            exclude_patterns: vec![],
+            max_file_kib: 256,
+            max_session_mib: 64,
+            retention_days: 14,
+            config_digest: "d".into(),
+            bytes_used: 0,
+        };
+        data.session = Some(s);
+        data.runs = vec![
+            crate::store::RunRecord {
+                id: "r1".into(),
+                session_id: "s-1".into(),
+                checkpoint_id: "c1".into(),
+                seq: 1,
+                time: "2026-01-01T00:00:10Z".into(),
+                check_name: "itinerary".into(),
+                check_digest: "d".into(),
+                image_id: "sha256:x".into(),
+                verdict: "fail".into(),
+                exit_code: 1,
+                duration_ms: 10,
+                signature: Some("CACHE_MISS".into()),
+                summary: "fail".into(),
+            },
+            crate::store::RunRecord {
+                id: "r2".into(),
+                session_id: "s-1".into(),
+                checkpoint_id: "c2".into(),
+                seq: 2,
+                time: "2026-01-01T00:00:20Z".into(),
+                check_name: "itinerary".into(),
+                check_digest: "d".into(),
+                image_id: "sha256:x".into(),
+                verdict: "pass".into(),
+                exit_code: 0,
+                duration_ms: 10,
+                signature: None,
+                summary: "pass".into(),
+            },
+        ];
+        let state = AppState::new(
+            dirs,
+            AppearanceConfig::default(),
+            None,
+            None,
+            false,
+            AppView::Overview,
+            false,
+            data,
+        );
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_frame(f, &state, Instant::now()))
+            .unwrap();
+        let hits = state.hits.borrow().clone();
+        assert_eq!(hits.menu_rows.len(), 6);
+        // Step 1 done, step 2 pending -> card button must open Isolate, NOT run demo!
+        assert_eq!(hits.demo_action, DemoAction::OpenIsolate);
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Recovery"));
+        assert!(rendered.contains("[i] Find culprit now"));
+    }
+
+    #[test]
+    fn content_panel_scrolls_long_export_and_resets_on_view_switch() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        let data = LoadedWorkspaceData {
+            export_markdown: (0..40)
+                .map(|i| format!("export-line-{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..Default::default()
+        };
+        let mut state = AppState::new(
+            dirs,
+            AppearanceConfig::default(),
+            None,
+            None,
+            false,
+            AppView::Export,
+            false,
+            data,
+        );
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_frame(f, &state, Instant::now()))
+            .unwrap();
+        assert!(state.last_max_scroll.get() > 10);
+        state.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert!(state.scroll_offset > 0);
+        state.set_view(AppView::Overview);
+        assert_eq!(state.scroll_offset, 0);
     }
 }
