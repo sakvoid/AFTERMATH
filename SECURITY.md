@@ -30,7 +30,7 @@ When executing `run` or `isolate`, `DockerRunner` enforces:
 - Zero host directory mounts (`-v`/`--mount` forbidden)
 - Zero Docker socket access
 - Zero host environment values or secrets forwarded
-- `--read-only` root filesystem with bounded `/tmp` and `/work` tmpfs populated strictly from an in-memory ustar tar stream of approved snapshot files
+- Ephemeral container rootfs (removed immediately after each trial) with bounded `/tmp` tmpfs (`noexec,nosuid,size=64m`), populated strictly via an in-memory POSIX ustar tar stream of approved snapshot files (`docker cp -`) — note: Docker Engine forbids `docker cp` into a `--read-only` rootfs and tmpfs mounts shadow pre-start copies, so rootfs is unprivileged ephemeral while `/fixture/probe` stays root-owned (`0755`) and non-writable by UID `65534`
 - `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user=65534:65534`
 - `--cpus=1`, `--memory=256m`, `--memory-swap=256m`, `--pids-limit=64`
 - Per-trial timeout and cancellation cleanup with `aftermath.owner=true` labels

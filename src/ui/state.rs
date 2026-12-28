@@ -81,6 +81,7 @@ pub struct LoadedWorkspaceData {
     pub scope_included: Vec<String>,
     pub scope_omitted: Vec<(String, String)>,
     pub replay_capability: ReplayCapability,
+    pub pending_isolation: Option<crate::reduce::IsolationRequest>,
 }
 
 impl Default for LoadedWorkspaceData {
@@ -105,6 +106,7 @@ impl Default for LoadedWorkspaceData {
             replay_capability: ReplayCapability::Unavailable {
                 reason: "Replay capability not probed.".to_string(),
             },
+            pending_isolation: None,
         }
     }
 }
@@ -337,6 +339,17 @@ impl AppState {
 
         if let Some(res) = finished {
             let label = res.evidence.display_label().to_string();
+            if let (Some(session), Some(pair)) = (&self.data.session, &self.data.paired_incident) {
+                if let Ok(store) = crate::store::Store::open(&self.dirs.db_path()) {
+                    let _ = crate::cli::persist_isolation_result(
+                        &store,
+                        session,
+                        &pair.fail_run.id,
+                        pair.pass_run.as_ref().map(|r| r.id.as_str()),
+                        &res,
+                    );
+                }
+            }
             self.data.isolation = Some(res);
             self.active_job = None;
             self.set_toast(format!("Replay finished: {label}"));
@@ -692,8 +705,21 @@ impl AppState {
             AppView::Investigate if key.code == KeyCode::Enter => {
                 self.view = AppView::Isolate;
             }
-            AppView::Isolate if key.code == KeyCode::Enter && self.data.isolation.is_some() => {
-                self.view = AppView::Verify;
+            AppView::Isolate if key.code == KeyCode::Enter => {
+                if self.data.isolation.is_some() {
+                    self.view = AppView::Verify;
+                } else if self.active_job.is_none()
+                    && matches!(
+                        self.data.replay_capability,
+                        ReplayCapability::Available { .. }
+                    )
+                {
+                    if let Some(req) = self.data.pending_isolation.clone() {
+                        let runner = Arc::new(crate::replay::docker::DockerRunner::new());
+                        let id = self.start_background_job(req, runner);
+                        self.set_toast(format!("Started restricted container replay job #{id}"));
+                    }
+                }
             }
             AppView::Verify if key.code == KeyCode::Enter => {
                 self.view = AppView::Export;

@@ -744,6 +744,16 @@ fn build_isolate_lines<'a>(
                 iso.discarded_files.join(", ")
             }
         )));
+    } else if state.data.pending_isolation.is_some()
+        && matches!(
+            state.data.replay_capability,
+            ReplayCapability::Available { .. }
+        )
+    {
+        lines.push(Line::from(Span::styled(
+            "Press [Enter] to start restricted Docker replay (network=none, no host mounts).",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        )));
     } else {
         lines.push(Line::from(
             "Run `aftermath isolate latest --budget 24` to execute bounded container replay.",

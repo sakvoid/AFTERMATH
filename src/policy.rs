@@ -70,6 +70,10 @@ fn patterns() -> &'static CompiledPatterns {
                 false,
             ),
             (
+                Regex::new(r"AIza[0-9A-Za-z_\-]{30,}").expect("valid google api key regex"),
+                false,
+            ),
+            (
                 Regex::new(r"-----BEGIN [A-Z ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+ PRIVATE KEY-----")
                     .expect("valid pem regex"),
                 false,
@@ -418,5 +422,23 @@ mod tests {
         });
         assert!(!res.allowed);
         assert!(res.reason.unwrap().to_lowercase().contains("secret"));
+
+        // Synthetic Google API key format (non-valid dummy value) must also be caught.
+        let fake_gkey = format!(
+            "const G: &str = \"{}{}\";",
+            "AIza", "0123456789abcdefghijklmnopqrstuvwxyz"
+        );
+        let res2 = evaluate_capture_policy(CapturePolicyInput {
+            path: "src/g.rs",
+            bytes: fake_gkey.as_bytes(),
+            is_symlink: false,
+            is_special_file: false,
+            max_file_bytes: 256 * 1024,
+            remaining_session_bytes: 1024 * 1024,
+            extra_sentinels: &[],
+            include_set: None,
+            exclude_set: None,
+        });
+        assert!(!res2.allowed);
     }
 }

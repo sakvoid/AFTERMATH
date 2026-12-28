@@ -90,8 +90,15 @@ fn docker_itinerary_simple_and_coupled_and_safety_matrix() {
         24,
     );
     let r1 = run_isolation(&simple, &runner, &cancel, |_| {}).unwrap();
-    assert_eq!(r1.evidence, EvidenceLabel::VerifiedForCheck);
+    assert_eq!(
+        r1.evidence,
+        EvidenceLabel::VerifiedForCheck,
+        "simple failed: reason={} trials={:?}",
+        r1.reason,
+        r1.trials
+    );
     assert_eq!(r1.candidate_files, vec!["src/cache.rs"]);
+    assert_eq!(r1.discarded_files, vec!["src/routes.rs"]);
 
     // 2. Coupled pair keeps both files
     let coupled = make_docker_req(
@@ -146,4 +153,26 @@ fn docker_itinerary_simple_and_coupled_and_safety_matrix() {
     );
     let r4 = run_isolation(&bud, &runner, &cancel, |_| {}).unwrap();
     assert_eq!(r4.evidence, EvidenceLabel::Inconclusive);
+
+    // 5. Real timeout container returns inconclusive and cleans up owned container
+    let to_req = make_docker_req(
+        "timeout",
+        "TIMEOUT",
+        &[("src/a.rs", "1")],
+        &[("src/a.rs", "2")],
+        4,
+    );
+    let r5 = run_isolation(&to_req, &runner, &cancel, |_| {}).unwrap();
+    assert_eq!(r5.evidence, EvidenceLabel::Inconclusive);
+
+    // Verify zero leftover aftermath-owned containers remain
+    let ps = std::process::Command::new("docker")
+        .args(["ps", "-aq", "--filter", "label=aftermath.owner=true"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&ps.stdout).trim().is_empty(),
+        "leftover owned containers detected: {}",
+        String::from_utf8_lossy(&ps.stdout)
+    );
 }

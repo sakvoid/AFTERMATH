@@ -17,7 +17,8 @@ use crate::replay::{
 /// - No Docker socket inside container
 /// - No host secrets / env values forwarded
 /// - No `--privileged`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`
-/// - Read-only rootfs with bounded tmpfs (`/tmp`, `/work`)
+/// - Ephemeral container rootfs (removed immediately after trial) populated only via `docker cp -`
+///   tar stream; bounded writable `/tmp` tmpfs (`noexec,nosuid,size=64m`); probe runs unprivileged as `65534:65534`
 /// - CPU, memory, PID and wall-clock timeout limits
 /// - Trusted local images only (`--pull=never`), resolved to immutable `sha256:` image ID
 /// - Owned container tracking & guaranteed cleanup via Drop guard
@@ -415,7 +416,6 @@ pub fn build_docker_create_args(
         "create".to_string(),
         "--pull=never".to_string(),
         "--network=none".to_string(),
-        "--read-only".to_string(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
         "--cpus=1".to_string(),
@@ -425,8 +425,6 @@ pub fn build_docker_create_args(
         "--user=65534:65534".to_string(),
         "--tmpfs".to_string(),
         "/tmp:rw,noexec,nosuid,size=64m".to_string(),
-        "--tmpfs".to_string(),
-        "/work:rw,nosuid,size=128m,mode=1777".to_string(),
         "--workdir".to_string(),
         workdir.to_string(),
         "--env".to_string(),
@@ -452,8 +450,38 @@ pub fn build_docker_create_args(
 /// Build an uncompressed POSIX ustar tar archive purely in memory from validated relative paths.
 pub fn build_snapshot_tar(files: &BTreeMap<String, (Vec<u8>, String)>) -> AppResult<Vec<u8>> {
     let mut out = Vec::new();
+    let mut created_dirs = std::collections::BTreeSet::new();
+
     for (path, (bytes, mode_str)) in files {
         let rel = validate_relative_path(path)?;
+        let mut prefix = String::new();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for dir in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(dir);
+            if created_dirs.insert(prefix.clone()) {
+                let dir_name = format!("{prefix}/");
+                let (name_b, prefix_b) = split_ustar_path(&dir_name)?;
+                let mut hdr = [0u8; 512];
+                hdr[..name_b.len()].copy_from_slice(name_b);
+                write_octal(&mut hdr[100..108], 0o755);
+                write_octal(&mut hdr[108..116], 65534);
+                write_octal(&mut hdr[116..124], 65534);
+                write_octal(&mut hdr[124..136], 0);
+                write_octal(&mut hdr[136..148], 0);
+                hdr[148..156].fill(b' ');
+                hdr[156] = b'5';
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[263..265].copy_from_slice(b"00");
+                hdr[345..345 + prefix_b.len()].copy_from_slice(prefix_b);
+                let cksum: u32 = hdr.iter().map(|b| *b as u32).sum();
+                hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+                out.extend_from_slice(&hdr);
+            }
+        }
+
         let (name_bytes, prefix_bytes) = split_ustar_path(&rel)?;
         let mode: u32 = if mode_str.ends_with("755") {
             0o755
@@ -533,13 +561,13 @@ mod tests {
         );
         assert!(args.contains(&"--network=none".to_string()));
         assert!(args.contains(&"--pull=never".to_string()));
-        assert!(args.contains(&"--read-only".to_string()));
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
         assert!(args.contains(&"--cpus=1".to_string()));
         assert!(args.contains(&"--memory=256m".to_string()));
         assert!(args.contains(&"--pids-limit=64".to_string()));
         assert!(args.contains(&"--user=65534:65534".to_string()));
+        assert!(args.contains(&"/tmp:rw,noexec,nosuid,size=64m".to_string()));
         assert!(!args
             .iter()
             .any(|a| a == "-v" || a == "--volume" || a == "--mount" || a == "--privileged"));

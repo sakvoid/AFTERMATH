@@ -201,6 +201,12 @@ pub enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Remove stopped sessions older than their configured retention window.
+    Expire {
+        /// Confirm deletion of expired sessions and unreferenced blobs.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Manage built-in visual themes.
     Theme {
         #[command(subcommand)]
@@ -1114,6 +1120,65 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
             }
             Ok(AppExitCode::Success)
         }
+        Commands::Expire { yes } => {
+            let store = Store::open(&dirs.db_path())?;
+            let blobs = BlobStore::open(dirs.blobs_dir())?;
+            if !yes {
+                let now = Utc::now();
+                let candidates: Vec<String> = store
+                    .list_sessions()?
+                    .into_iter()
+                    .filter(|s| {
+                        s.state != "RECORDING"
+                            && chrono::DateTime::parse_from_rfc3339(&s.started_at)
+                                .ok()
+                                .is_some_and(|dt| {
+                                    now - dt.with_timezone(&Utc)
+                                        > chrono::Duration::days(s.retention_days as i64)
+                                })
+                    })
+                    .map(|s| s.id)
+                    .collect();
+                if cli.json {
+                    println!(
+                        "{}",
+                        to_clean_json(&serde_json::json!({
+                            "schema": 1,
+                            "dry_run": true,
+                            "expired_candidates": candidates,
+                        }))?
+                    );
+                    return Ok(AppExitCode::Success);
+                }
+                if candidates.is_empty() {
+                    println!("No stopped sessions exceed their retention window.");
+                    return Ok(AppExitCode::Success);
+                }
+                println!("Sessions past retention window: {}", candidates.join(", "));
+                if !confirm_prompt("Delete expired sessions and unreferenced blobs?")? {
+                    return Err(AppError::cancelled("Expire cancelled; nothing deleted."));
+                }
+            }
+            let reports = store.expire_old_sessions(&blobs, Utc::now())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    to_clean_json(&serde_json::json!({
+                        "schema": 1,
+                        "expired": reports,
+                    }))?
+                );
+            } else {
+                println!("Expired {} session(s).", reports.len());
+                for r in reports {
+                    println!(
+                        "  Deleted {} ({} blobs / {} bytes reclaimed)",
+                        r.session_id, r.gc.removed_blobs, r.gc.reclaimed_bytes
+                    );
+                }
+            }
+            Ok(AppExitCode::Success)
+        }
     }
 }
 
@@ -1333,6 +1398,18 @@ fn load_workspace_data(
     data.checkpoints = store.list_checkpoints(&session.id).unwrap_or_default();
     data.runs = store.list_runs(&session.id).unwrap_or_default();
 
+    let project_cfg = repo_root
+        .as_deref()
+        .and_then(|r| load_project_config(r).ok());
+    let linked_units = project_cfg
+        .as_ref()
+        .map(|c| c.linked_units.clone())
+        .unwrap_or_default();
+    let configured_checks: Vec<String> = project_cfg
+        .as_ref()
+        .map(|c| c.checks.keys().cloned().collect())
+        .unwrap_or_default();
+
     let pair = pair_incident(&data.runs, None, None, None);
     if let Some(ref p) = pair {
         if let (Some(b), Some(fc), Some(pc)) = (
@@ -1354,7 +1431,7 @@ fn load_workspace_data(
                         &p.check_name,
                         &p.failure_signature.marker,
                         &p.failure_signature.summary,
-                        &[],
+                        &linked_units,
                     );
                     let mut paths: Vec<String> = ff.keys().chain(pf.keys()).cloned().collect();
                     paths.sort();
@@ -1369,8 +1446,60 @@ fn load_workspace_data(
                         &ff,
                         &pf,
                         &data.runs,
-                        &[],
+                        &configured_checks,
                     ));
+
+                    if let (Some(cfg), Some(check_def)) = (
+                        project_cfg.as_ref(),
+                        project_cfg
+                            .as_ref()
+                            .and_then(|c| c.checks.get(&p.check_name)),
+                    ) {
+                        if let (Ok(fail_bytes), Ok(pass_bytes), Ok(check_digest)) = (
+                            load_checkpoint_bytes(&fe, b),
+                            load_checkpoint_bytes(&pe, b),
+                            crate::config::ProjectConfig::check_digest(&p.check_name, check_def),
+                        ) {
+                            let pass_run_id =
+                                p.pass_run.as_ref().map(|r| r.id.as_str()).unwrap_or("open");
+                            let incident_id = format!(
+                                "i-{}",
+                                &blake3_hex(
+                                    format!("{}:{}", p.fail_run.id, pass_run_id).as_bytes()
+                                )[..8]
+                            );
+                            let mut all_linked = linked_units.clone();
+                            for (old_p, new_p) in
+                                detect_git_renames(&PathBuf::from(&session.root_path))
+                            {
+                                all_linked.push(vec![old_p, new_p]);
+                            }
+                            data.pending_isolation = Some(IsolationRequest {
+                                incident_id,
+                                check_name: p.check_name.clone(),
+                                check: check_def.clone(),
+                                check_digest,
+                                from_checkpoint_id: fc.id.clone(),
+                                to_checkpoint_id: pc.id.clone(),
+                                from_cwd: fc.runtime.cwd.clone(),
+                                to_cwd: pc.runtime.cwd.clone(),
+                                from_completeness: fc.completeness.clone(),
+                                omitted_paths: fc
+                                    .omitted_paths
+                                    .iter()
+                                    .map(|o| o.path.clone())
+                                    .collect(),
+                                fail_files: fail_bytes,
+                                pass_files: pass_bytes,
+                                linked_units: all_linked,
+                                failure: p.failure_signature.clone(),
+                                max_trials: cfg.replay.max_trials,
+                                max_seconds: cfg.replay.max_seconds,
+                                repeats: cfg.replay.repeats,
+                                extra_sentinels: vec![],
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1381,9 +1510,13 @@ fn load_workspace_data(
         if let Some(inc) = incidents.first() {
             if let Some(raw) = &inc.report_json {
                 if let Ok(rep) = serde_json::from_str::<crate::export::IncidentReportV1>(raw) {
+                    let argv = project_cfg
+                        .as_ref()
+                        .and_then(|c| c.checks.get(&rep.check).map(|d| d.argv.clone()))
+                        .unwrap_or_else(|| vec!["/fixture/probe".into(), rep.check.clone()]);
                     data.export_markdown = build_export_markdown(
                         &session.project_alias,
-                        &["/fixture/probe".into(), rep.check.clone()],
+                        &argv,
                         &rep,
                         "Persisted incident report.",
                         true,
