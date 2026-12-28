@@ -1,0 +1,6 @@
+{
+  "name": "AFTERMATH",
+  "description": "Reconstruct a debugging session, isolate a change and verify a fix against a specific failure.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

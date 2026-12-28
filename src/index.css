@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+:root {
+  --am-bg: #08090F;
+  --am-surface: #0D0F18;
+  --am-surface-elevated: #121522;
+  --am-border: #1E2236;
+  --am-accent: #B4A1FF;
+  --am-accent-deep: #8264DA;
+  --am-highlight: #E4D9FF;
+  --am-verified: #E8C585;
+  --am-failure: #FA788B;
+  --am-text: #D8D9F2;
+  --am-muted: #969DBB;
+  --am-font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+  --am-font-sans: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--am-bg);
+  color: var(--am-text);
+  font-family: var(--am-font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  color-scheme: dark;
+}
+
+/* Braille / ASCII terminal surface */
+.am-terminal-art {
+  font-family: var(--am-font-mono);
+  font-variant-ligatures: none;
+  line-height: 1.0;
+  letter-spacing: 0px;
+  white-space: pre;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.am-mono {
+  font-family: var(--am-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.am-hc {
+  --am-bg: #000000;
+  --am-surface: #07080D;
+  --am-surface-elevated: #11131E;
+  --am-border: #6D7496;
+  --am-text: #FFFFFF;
+  --am-muted: #C8CEE8;
+}
+
+/* Subtle custom scrollbars for terminal panes */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--am-border);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--am-muted);
+}
+
+/* Visible accessible focus ring */
+:focus-visible {
+  outline: 1.5px solid var(--am-highlight);
+  outline-offset: 2px;
+}
