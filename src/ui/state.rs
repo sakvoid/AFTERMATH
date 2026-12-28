@@ -1,9 +1,11 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use crate::config::{
     save_appearance, AppDirs, AppearanceConfig, GlyphMode, MotionMode, SaveAppearanceOutcome,
@@ -163,10 +165,20 @@ pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("splash", "Replay 2.4s launch splash"),
 ];
 
+#[derive(Debug, Clone, Default)]
+pub struct HitRegions {
+    pub art_canvas: Rect,
+    pub prev_theme: Rect,
+    pub next_theme: Rect,
+    pub swatches: Vec<(Rect, ThemeId)>,
+    pub menu_rows: Vec<(Rect, usize)>,
+}
+
 pub struct AppState {
     pub dirs: AppDirs,
     pub appearance: AppearanceConfig,
     pub appearance_hash: Option<String>,
+    pub saved_theme_id: String,
     pub appearance_warning: Option<String>,
     pub no_color: bool,
     pub view: AppView,
@@ -174,6 +186,8 @@ pub struct AppState {
     pub focused_pane: usize,
     pub selected_event_idx: usize,
     pub scrub_cp_idx: usize,
+    pub manual_scrub: Option<f64>,
+    pub pulse_started_at: Option<Instant>,
     pub filter_failures: bool,
     pub show_diff_modal: bool,
     pub recall_query: String,
@@ -194,6 +208,7 @@ pub struct AppState {
     pub active_job: Option<ActiveJobHandle>,
     pub custom_status_note: Option<String>,
     pub preview_only_exit: bool,
+    pub hits: RefCell<HitRegions>,
 }
 
 impl AppState {
@@ -226,17 +241,21 @@ impl AppState {
                 .unwrap_or(0),
             show_toml: false,
         };
+        let saved_theme_id = appearance.theme.clone();
         Self {
             dirs,
             appearance,
             appearance_hash,
+            saved_theme_id,
             appearance_warning,
             no_color,
             view: initial_view,
             menu_idx: 0,
-            focused_pane: 0,
+            focused_pane: 1,
             selected_event_idx: 0,
             scrub_cp_idx,
+            manual_scrub: None,
+            pulse_started_at: None,
             filter_failures: false,
             show_diff_modal: false,
             recall_query: String::new(),
@@ -258,6 +277,7 @@ impl AppState {
             },
             data,
             next_job_id: 1,
+            hits: RefCell::new(HitRegions::default()),
             active_job: None,
             custom_status_note: None,
             preview_only_exit: false,
@@ -426,10 +446,24 @@ impl AppState {
         };
 
         let cp_count = self.data.checkpoints.len();
-        let scrub_progress = if cp_count <= 1 {
-            0.5
-        } else {
-            (self.scrub_cp_idx.min(cp_count - 1) as f64) / ((cp_count - 1) as f64)
+        let scrub_progress = self.manual_scrub.unwrap_or_else(|| {
+            if cp_count <= 1 {
+                0.5
+            } else {
+                (self.scrub_cp_idx.min(cp_count - 1) as f64) / ((cp_count - 1) as f64)
+            }
+        });
+
+        let pulse = match self.pulse_started_at {
+            Some(t) => {
+                let dt = now.saturating_duration_since(t).as_secs_f64();
+                if dt >= 0.65 {
+                    0.0
+                } else {
+                    (1.0 - dt / 0.65).powi(2)
+                }
+            }
+            None => 0.0,
         };
 
         let glyph_mode = match app.glyphs {
@@ -448,6 +482,141 @@ impl AppState {
             high_contrast: app.high_contrast,
             glyph_mode,
             splash_progress: self.splash_progress(now),
+            pulse,
+        }
+    }
+
+    pub fn select_theme(&mut self, id: ThemeId) {
+        self.appearance.theme = id.as_str().to_string();
+        self.picker.preview_config.theme = id.as_str().to_string();
+        if let Some(pos) = ThemeId::ALL.iter().position(|t| *t == id) {
+            self.picker.cursor = pos;
+        }
+        self.trigger_pulse();
+    }
+
+    pub fn cycle_theme(&mut self, delta: isize) {
+        let len = ThemeId::ALL.len() as isize;
+        let cur = ThemeId::ALL
+            .iter()
+            .position(|t| *t == self.active_theme_id())
+            .unwrap_or(0) as isize;
+        let next = ((cur + delta).rem_euclid(len)) as usize;
+        self.select_theme(ThemeId::ALL[next]);
+    }
+
+    pub fn trigger_pulse(&mut self) {
+        self.pulse_started_at = Some(Instant::now());
+    }
+
+    pub fn save_current_theme(&mut self) {
+        let next = self.appearance.clone();
+        self.appearance_warning = None;
+        match save_appearance(&self.dirs, &next, self.appearance_hash.as_deref()) {
+            SaveAppearanceOutcome::Saved { new_hash } => {
+                self.appearance_hash = Some(new_hash);
+                self.saved_theme_id = next.theme.clone();
+                self.picker.saved_config = next;
+                self.set_toast("✓ Saved theme");
+            }
+            SaveAppearanceOutcome::SessionOnly { reason } => {
+                self.set_toast(format!("Session only ({})", sanitise_single_line(&reason)));
+            }
+            SaveAppearanceOutcome::Conflict { message } => {
+                self.appearance_warning = Some(message);
+                self.set_toast("Session only (concurrent edit detected)");
+            }
+        }
+    }
+
+    pub fn is_theme_unsaved(&self) -> bool {
+        self.active_appearance().theme != self.saved_theme_id
+    }
+
+    /// Handle direct mouse interaction with the left live theme panel and right working options.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if self.splash_started_at.is_some()
+            || self.picker.open
+            || self.palette.open
+            || self.help_open
+            || self.show_diff_modal
+        {
+            return false;
+        }
+        let x = mouse.column;
+        let y = mouse.row;
+        let in_rect = |r: Rect| -> bool {
+            r.width > 0
+                && r.height > 0
+                && x >= r.x
+                && x < r.x + r.width
+                && y >= r.y
+                && y < r.y + r.height
+        };
+        let hits = self.hits.borrow().clone();
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if in_rect(hits.prev_theme) {
+                    self.cycle_theme(-1);
+                    return true;
+                }
+                if in_rect(hits.next_theme) {
+                    self.cycle_theme(1);
+                    return true;
+                }
+                for (rect, tid) in hits.swatches {
+                    if in_rect(rect) {
+                        self.select_theme(tid);
+                        return true;
+                    }
+                }
+                if in_rect(hits.art_canvas) {
+                    self.focused_pane = 0;
+                    let frac = ((x - hits.art_canvas.x) as f64)
+                        / (hits.art_canvas.width.saturating_sub(1).max(1) as f64);
+                    self.manual_scrub = Some(frac.clamp(0.0, 1.0));
+                    self.trigger_pulse();
+                    return true;
+                }
+                for (rect, idx) in hits.menu_rows {
+                    if in_rect(rect) && self.view == AppView::Overview {
+                        self.focused_pane = 1;
+                        self.menu_idx = idx;
+                        if let Some(target) = AppView::MENU.get(idx) {
+                            self.view = *target;
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if in_rect(hits.art_canvas) {
+                    let frac = ((x - hits.art_canvas.x) as f64)
+                        / (hits.art_canvas.width.saturating_sub(1).max(1) as f64);
+                    self.manual_scrub = Some(frac.clamp(0.0, 1.0));
+                    return true;
+                }
+                false
+            }
+            MouseEventKind::ScrollUp => {
+                if in_rect(hits.art_canvas) {
+                    let cur = self.manual_scrub.unwrap_or(0.5);
+                    self.manual_scrub = Some((cur - 0.06).clamp(0.0, 1.0));
+                    return true;
+                }
+                false
+            }
+            MouseEventKind::ScrollDown => {
+                if in_rect(hits.art_canvas) {
+                    let cur = self.manual_scrub.unwrap_or(0.5);
+                    self.manual_scrub = Some((cur + 0.06).clamp(0.0, 1.0));
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -478,6 +647,7 @@ impl AppState {
         match save_appearance(&self.dirs, &next, self.appearance_hash.as_deref()) {
             SaveAppearanceOutcome::Saved { new_hash } => {
                 self.appearance_hash = Some(new_hash);
+                self.saved_theme_id = next.theme.clone();
                 self.set_toast("✓ Saved");
             }
             SaveAppearanceOutcome::SessionOnly { reason } => {
@@ -605,6 +775,31 @@ impl AppState {
                 self.open_theme_picker();
                 return;
             }
+            KeyCode::Char('[') => {
+                self.cycle_theme(-1);
+                return;
+            }
+            KeyCode::Char(']') => {
+                self.cycle_theme(1);
+                return;
+            }
+            KeyCode::Char('s') => {
+                self.save_current_theme();
+                return;
+            }
+            KeyCode::Char(' ') => {
+                self.trigger_pulse();
+                return;
+            }
+            KeyCode::Char(d @ '1'..='9') => {
+                let idx = (d as u8 - b'1') as usize;
+                self.select_theme(ThemeId::ALL[idx]);
+                return;
+            }
+            KeyCode::Char('0') => {
+                self.select_theme(ThemeId::ALL[9]);
+                return;
+            }
             KeyCode::Char('a') => {
                 self.ambient_mode = !self.ambient_mode;
                 return;
@@ -656,9 +851,44 @@ impl AppState {
             _ => {}
         }
 
+        // When left live-theme pane is focused, arrows switch themes & scrub directly!
+        if self.focused_pane == 0 {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.cycle_theme(-1);
+                    return;
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    self.cycle_theme(1);
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let cur = self.manual_scrub.unwrap_or(0.5);
+                    self.manual_scrub = Some((cur - 0.08).clamp(0.0, 1.0));
+                    return;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let cur = self.manual_scrub.unwrap_or(0.5);
+                    self.manual_scrub = Some((cur + 0.08).clamp(0.0, 1.0));
+                    return;
+                }
+                KeyCode::Enter => {
+                    self.save_current_theme();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // View-specific navigation.
         match self.view {
             AppView::Overview => match key.code {
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.cycle_theme(-1);
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    self.cycle_theme(1);
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.menu_idx = (self.menu_idx + AppView::MENU.len() - 1) % AppView::MENU.len();
                 }

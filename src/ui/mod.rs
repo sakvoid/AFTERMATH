@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event};
+use crossterm::event::{
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -27,7 +29,12 @@ fn restore_terminal_raw() {
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableFocusChange, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            DisableFocusChange,
+            LeaveAlternateScreen
+        );
         let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
     }
 }
@@ -47,7 +54,12 @@ impl TerminalGuard {
 
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableFocusChange) {
+        if let Err(e) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableFocusChange,
+            EnableMouseCapture
+        ) {
             let _ = disable_raw_mode();
             return Err(e.into());
         }
@@ -131,6 +143,11 @@ fn run_loop(
                     // Drain only immediate key action cleanly and redraw immediately.
                     state.handle_key(key);
                     dirty = true;
+                }
+                Event::Mouse(mouse) => {
+                    if state.handle_mouse(mouse) {
+                        dirty = true;
+                    }
                 }
                 Event::Resize(_, _) => {
                     dirty = true;

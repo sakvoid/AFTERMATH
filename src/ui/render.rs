@@ -136,6 +136,16 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
         return;
     }
 
+    // Reset hitboxes before painting this frame.
+    {
+        let mut h = state.hits.borrow_mut();
+        h.art_canvas = Rect::default();
+        h.prev_theme = Rect::default();
+        h.next_theme = Rect::default();
+        h.swatches.clear();
+        h.menu_rows.clear();
+    }
+
     // Keep last column safe from terminal auto-wrap.
     let safe_area = Rect {
         x: area.x,
@@ -155,22 +165,23 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
 
     draw_header(frame, rows[0], state);
 
-    let wide = safe_area.width >= 109 && safe_area.height >= 36;
-    let compact = safe_area.width >= 77 && safe_area.height >= 24;
-    let show_art = state.active_appearance().art && (wide || compact);
+    // Keep the live interactive theme scene visible on the LEFT across all normal sizes (>= 60x18)
+    // with the working options right beside it on the RIGHT.
+    let can_split = safe_area.width >= 60 && safe_area.height >= 18;
+    let show_art = state.active_appearance().art && can_split;
     let suppress_art = state.show_diff_modal;
 
     if show_art && !suppress_art {
         let art_pct = if state.view == AppView::Timeline {
-            if wide {
-                28
+            if safe_area.width >= 105 {
+                40
             } else {
-                22
+                34
             }
-        } else if wide {
-            46
+        } else if safe_area.width >= 96 {
+            48
         } else {
-            36
+            44
         };
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -394,13 +405,28 @@ fn draw_scene_panel(
     let def = theme_definition(theme_id);
     let p = &def.palette;
     let nc = state.no_color;
+    let idx_1 = ThemeId::ALL
+        .iter()
+        .position(|t| *t == theme_id)
+        .unwrap_or(0)
+        + 1;
+    let unsaved_tag = if state.is_theme_unsaved() {
+        " · unsaved [s]"
+    } else {
+        ""
+    };
     let border_col = if state.focused_pane == 0 {
-        p.secondary
+        p.primary
     } else {
         p.border
     };
     let block = Block::default()
-        .borders(Borders::RIGHT)
+        .title(Span::styled(
+            format!(" ◉ {} ({}/10){} ", def.name, idx_1, unsaved_tag),
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(fg_style(border_col, nc))
         .style(base_style(p.text, p.bg, nc));
     let inner = block.inner(area);
@@ -419,7 +445,7 @@ fn draw_scene_panel(
             .as_secs_f64()
     };
     let signals = state.scene_signals(now);
-    let art_h = inner.height.saturating_sub(2).max(1);
+    let art_h = inner.height.saturating_sub(3).max(1);
     let art_rect = Rect {
         x: inner.x,
         y: inner.y,
@@ -436,32 +462,112 @@ fn draw_scene_panel(
     );
     blit_scene_grid(frame.buffer_mut(), art_rect, &grid, p.bg, nc);
 
-    // Elegant subtle divider + caption line underneath the artwork
-    let cap_y = inner.y + inner.height.saturating_sub(2);
+    state.hits.borrow_mut().art_canvas = art_rect;
+
+    // Divider above interactive theme rail.
+    let div_y = inner.y + art_h;
     let div = "─".repeat(inner.width.saturating_sub(2) as usize);
     frame.buffer_mut().set_stringn(
         inner.x + 1,
-        cap_y,
+        div_y,
         &div,
         inner.width.saturating_sub(2) as usize,
         fg_style(p.border, nc),
     );
 
-    let motion_tag = if state.paused {
-        "PAUSED"
-    } else {
-        match state.active_appearance().motion {
-            crate::config::MotionMode::Full => "LIVE",
-            crate::config::MotionMode::Reduced => "STILL",
-            crate::config::MotionMode::Off => "STATIC",
-        }
+    // Interactive clickable theme rail: ◀  1 2 3 4 5 6 7 8 9 0  ▶
+    let rail_y = div_y + 1;
+    let mut cx = inner.x + 1;
+    let prev_rect = Rect {
+        x: cx,
+        y: rail_y,
+        width: 3.min(inner.width.saturating_sub(1)),
+        height: 1,
     };
-    let caption = format!(" {} · {}  [{}]", def.name, def.scrub_hint, motion_tag);
+    frame.buffer_mut().set_string(
+        cx,
+        rail_y,
+        " ◀ ",
+        fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+    );
+    cx += 3;
+
+    let swatch_w = if inner.width >= 44 { 3u16 } else { 2u16 };
+    let mut swatch_hits = Vec::with_capacity(10);
+    for (i, tid) in ThemeId::ALL.iter().enumerate() {
+        if cx + swatch_w + 3 > inner.x + inner.width {
+            break;
+        }
+        let td = theme_definition(*tid);
+        let active = *tid == theme_id;
+        let key_ch = if i == 9 {
+            '0'
+        } else {
+            (b'1' + i as u8) as char
+        };
+        let label = if swatch_w >= 3 {
+            format!(" {key_ch} ")
+        } else {
+            format!("{key_ch} ")
+        };
+        let style = if active {
+            if nc {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(to_color(p.bg, false))
+                    .bg(to_color(td.palette.primary, false))
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            fg_style(td.palette.primary, nc)
+        };
+        frame.buffer_mut().set_string(cx, rail_y, &label, style);
+        swatch_hits.push((
+            Rect {
+                x: cx,
+                y: rail_y,
+                width: swatch_w,
+                height: 1,
+            },
+            *tid,
+        ));
+        cx += swatch_w;
+    }
+
+    let next_rect = Rect {
+        x: cx,
+        y: rail_y,
+        width: 3.min((inner.x + inner.width).saturating_sub(cx)),
+        height: 1,
+    };
+    if next_rect.width >= 2 {
+        frame.buffer_mut().set_string(
+            cx,
+            rail_y,
+            " ▶ ",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        );
+    }
+
+    {
+        let mut hits = state.hits.borrow_mut();
+        hits.prev_theme = prev_rect;
+        hits.next_theme = next_rect;
+        hits.swatches = swatch_hits;
+    }
+
+    let hint_y = rail_y + 1;
+    let caption = if inner.width >= 48 {
+        " Click/1-0: theme · drag/wheel: scrub · Space: pulse"
+    } else {
+        " 1-0/‹› theme · Space pulse"
+    };
     frame.buffer_mut().set_stringn(
-        inner.x + 1,
-        cap_y + 1,
-        &caption,
-        inner.width.saturating_sub(2) as usize,
+        inner.x,
+        hint_y,
+        caption,
+        inner.width as usize,
         fg_style(p.muted, nc),
     );
 }
@@ -625,6 +731,23 @@ fn draw_overview_dashboard(
         ]);
         menu_lines.push(title_line);
         menu_lines.push(desc_line);
+    }
+    {
+        let mut hits = state.hits.borrow_mut();
+        for idx in 0..AppView::MENU.len() {
+            let y = sections[1].y + (idx as u16) * 2;
+            if y < sections[1].y + sections[1].height {
+                hits.menu_rows.push((
+                    Rect {
+                        x: sections[1].x,
+                        y,
+                        width: sections[1].width,
+                        height: 2.min((sections[1].y + sections[1].height).saturating_sub(y)),
+                    },
+                    idx,
+                ));
+            }
+        }
     }
     frame.render_widget(Paragraph::new(menu_lines), sections[1]);
 
@@ -1359,16 +1482,16 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             format!(" {sid} · cp:{cp} · {budget}  │  "),
             fg_style(p.muted, nc),
         ),
-        Span::styled("[t]", fg_style(p.primary, nc)),
+        Span::styled("[1-0/‹›]", fg_style(p.primary, nc)),
         Span::styled(" Theme  ", fg_style(p.muted, nc)),
-        Span::styled("[a]", fg_style(p.primary, nc)),
-        Span::styled(" Ambient  ", fg_style(p.muted, nc)),
-        Span::styled("[p]", fg_style(p.primary, nc)),
-        Span::styled(" Pause  ", fg_style(p.muted, nc)),
-        Span::styled("[Ctrl+P]", fg_style(p.primary, nc)),
-        Span::styled(" Cmd  ", fg_style(p.muted, nc)),
-        Span::styled("[?]", fg_style(p.primary, nc)),
-        Span::styled(" Help  ", fg_style(p.muted, nc)),
+        Span::styled("[Space]", fg_style(p.primary, nc)),
+        Span::styled(" Pulse  ", fg_style(p.muted, nc)),
+        Span::styled("[s]", fg_style(p.primary, nc)),
+        Span::styled(" Save  ", fg_style(p.muted, nc)),
+        Span::styled("[t]", fg_style(p.primary, nc)),
+        Span::styled(" Picker  ", fg_style(p.muted, nc)),
+        Span::styled("[Tab]", fg_style(p.primary, nc)),
+        Span::styled(" Pane  ", fg_style(p.muted, nc)),
         Span::styled("[q]", fg_style(p.primary, nc)),
         Span::styled(" Quit", fg_style(p.muted, nc)),
     ];
@@ -1739,5 +1862,66 @@ mod tests {
         let buf = term.backend().buffer();
         let joined: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(joined.contains("Theme & Appearance"));
+    }
+
+    #[test]
+    fn left_scene_stays_visible_and_interactive_beside_right_options() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        let mut state = AppState::new(
+            dirs,
+            AppearanceConfig::default(),
+            None,
+            None,
+            false,
+            AppView::Overview,
+            false,
+            LoadedWorkspaceData::default(),
+        );
+        // Even in compact 80x24 or 70x20 terminals, left live scene + right options both appear.
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_frame(f, &state, Instant::now()))
+            .unwrap();
+        let hits = state.hits.borrow().clone();
+        assert!(hits.art_canvas.width > 10 && hits.art_canvas.height > 8);
+        assert_eq!(hits.swatches.len(), 10);
+
+        // Direct key `9` jumps straight to Butterfly without opening a modal.
+        state.handle_key(KeyEvent::from(KeyCode::Char('9')));
+        assert_eq!(state.active_theme_id(), ThemeId::Butterfly);
+        assert!(state.is_theme_unsaved());
+        // `]` cycles to Nebula, `[` back to Butterfly.
+        state.handle_key(KeyEvent::from(KeyCode::Char(']')));
+        assert_eq!(state.active_theme_id(), ThemeId::Nebula);
+        state.handle_key(KeyEvent::from(KeyCode::Char('[')));
+        assert_eq!(state.active_theme_id(), ThemeId::Butterfly);
+
+        // Space triggers non-verifying interactive pulse.
+        state.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert!(state.scene_signals(Instant::now()).pulse > 0.0);
+
+        // Clicking swatch #6 switches straight to Hourglass.
+        let (r6, tid6) = hits.swatches[5];
+        assert_eq!(tid6, ThemeId::Hourglass);
+        assert!(state.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r6.x,
+            row: r6.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(state.active_theme_id(), ThemeId::Hourglass);
+
+        // Clicking right menu row #2 (Timeline) opens Timeline view directly.
+        let (mr, idx) = hits.menu_rows[2];
+        assert_eq!(idx, 2);
+        assert!(state.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: mr.x + 1,
+            row: mr.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(state.view, AppView::Timeline);
     }
 }

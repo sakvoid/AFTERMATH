@@ -313,6 +313,8 @@ pub struct SceneSignals {
     pub high_contrast: bool,
     pub glyph_mode: RenderGlyphMode,
     pub splash_progress: Option<f64>,
+    /// Non-verifying interactive visual pulse (`0.0..=1.0`) from click or Space.
+    pub pulse: f64,
 }
 
 impl Default for SceneSignals {
@@ -326,6 +328,7 @@ impl Default for SceneSignals {
             high_contrast: false,
             glyph_mode: RenderGlyphMode::Braille,
             splash_progress: None,
+            pulse: 0.0,
         }
     }
 }
@@ -386,7 +389,7 @@ pub fn render_scene(
     let cy = buf.dot_h as f64 * 0.50;
     let min_dim = (buf.dot_w.min(buf.dot_h)) as f64;
     let r_core = min_dim * 0.185;
-    let clock = time_sec + (signals.scrub_progress - 0.5) * 8.0;
+    let clock = time_sec + (signals.scrub_progress - 0.5) * 8.0 + signals.pulse * 0.9;
 
     match theme_id {
         ThemeId::EventHorizon => astronomical::draw_event_horizon(
