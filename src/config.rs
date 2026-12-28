@@ -99,8 +99,8 @@ impl AppDirs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SplashMode {
-    #[default]
     FirstLaunch,
+    #[default]
     Always,
     Never,
 }
@@ -179,7 +179,7 @@ impl Default for AppearanceConfig {
         Self {
             version: 1,
             theme: "event-horizon".to_string(),
-            splash: SplashMode::FirstLaunch,
+            splash: SplashMode::Always,
             motion: MotionMode::Full,
             glyphs: GlyphMode::Auto,
             art: true,
@@ -273,8 +273,8 @@ pub fn load_appearance(dirs: &AppDirs) -> LoadedAppearance {
             "always" => SplashMode::Always,
             "never" => SplashMode::Never,
             _ => {
-                warnings.push(format!("Unknown splash mode `{s}`; using first-launch."));
-                SplashMode::FirstLaunch
+                warnings.push(format!("Unknown splash mode `{s}`; using always."));
+                SplashMode::Always
             }
         };
     }
