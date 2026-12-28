@@ -1,8 +1,28 @@
+# Rust build artifacts
+/target/
+*.rs.bk
+
+# Local databases & temp files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Playground / Node
+playground/node_modules/
+playground/dist/
+playground/build/
+playground/coverage/
 node_modules/
 build/
 dist/
 coverage/
+
+# OS & logs
 .DS_Store
+Thumbs.db
 *.log
 .env*
 !.env.example
+!playground/.env.example
