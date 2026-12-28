@@ -1,4 +1,5 @@
-//! Deterministic 2x4 sub-character dot-grid framebuffer producing Braille or ASCII cells.
+//! Deterministic 2x4 sub-character dot-grid framebuffer producing Braille or ASCII cells
+//! with smooth brightness-weighted foreground shading for atmospheric depth.
 
 const BRAILLE_BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 const ASCII_RAMP: &[u8] = b" .:-=+*#%@";
@@ -14,9 +15,18 @@ impl Rgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
+
+    /// Linearly blend `self` toward `other` by `t` in `[0.0, 1.0]`.
+    pub fn lerp(self, other: Rgb, t: f64) -> Rgb {
+        let t = t.clamp(0.0, 1.0);
+        let r = (self.r as f64 * (1.0 - t) + other.r as f64 * t).round() as u8;
+        let g = (self.g as f64 * (1.0 - t) + other.g as f64 * t).round() as u8;
+        let b = (self.b as f64 * (1.0 - t) + other.b as f64 * t).round() as u8;
+        Rgb { r, g, b }
+    }
 }
 
-/// Deterministic Mulberry32 PRNG matching the reference TypeScript implementation.
+/// Deterministic Mulberry32 PRNG matching the reference specification.
 #[derive(Debug, Clone)]
 pub struct Rng {
     state: u32,
@@ -37,6 +47,47 @@ impl Rng {
         let out = t ^ (t >> 14);
         (out as f64) / 4_294_967_296.0
     }
+}
+
+/// Fast deterministic 2D lattice hash in `[0.0, 1.0]`.
+fn hash2(ix: i32, iy: i32, seed: u64) -> f64 {
+    let mut h = (ix as u32)
+        .wrapping_mul(0x27d4_eb2d)
+        .wrapping_add((iy as u32).wrapping_mul(0x1656_67b1))
+        .wrapping_add(seed as u32);
+    h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b);
+    h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
+    ((h ^ (h >> 16)) as f64) / 4_294_967_296.0
+}
+
+/// Smooth bilinear value noise in `[0.0, 1.0]`.
+pub fn value_noise2(x: f64, y: f64, seed: u64) -> f64 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f64;
+    let fy = y - iy as f64;
+    let u = fx * fx * (3.0 - 2.0 * fx);
+    let v = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash2(ix, iy, seed);
+    let b = hash2(ix + 1, iy, seed);
+    let c = hash2(ix, iy + 1, seed);
+    let d = hash2(ix + 1, iy + 1, seed);
+    a * (1.0 - u) * (1.0 - v) + b * u * (1.0 - v) + c * (1.0 - u) * v + d * u * v
+}
+
+/// 4-octave fractal Brownian motion noise in `[0.0, 1.0]`.
+pub fn fbm2(x: f64, y: f64, seed: u64) -> f64 {
+    let mut total = 0.0;
+    let mut amp = 0.52;
+    let mut freq = 1.0;
+    let mut norm = 0.0;
+    for oct in 0..4 {
+        total += value_noise2(x * freq, y * freq, seed.wrapping_add(oct * 131)) * amp;
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.05;
+    }
+    total / norm
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +155,7 @@ impl DotBuffer {
             dot_h,
             intensity: vec![0.0; size],
             color_idx: vec![-1; size],
-            palette: Vec::with_capacity(16),
+            palette: Vec::with_capacity(32),
         }
     }
 
@@ -138,14 +189,33 @@ impl DotBuffer {
         }
     }
 
+    /// Additive-feeling soft glow dot (max blend on brighter halo).
     pub fn plot_glow(&mut self, x: f64, y: f64, brightness: f64, color: Rgb) {
         self.plot(x, y, brightness, color);
-        self.plot(x + 1.0, y, brightness * 0.55, color);
-        self.plot(x, y + 1.0, brightness * 0.55, color);
-        self.plot(x - 1.0, y, brightness * 0.45, color);
-        self.plot(x, y - 1.0, brightness * 0.45, color);
+        self.plot(x + 1.0, y, brightness * 0.62, color);
+        self.plot(x - 1.0, y, brightness * 0.62, color);
+        self.plot(x, y + 1.0, brightness * 0.62, color);
+        self.plot(x, y - 1.0, brightness * 0.62, color);
+        self.plot(x + 1.0, y + 1.0, brightness * 0.34, color);
+        self.plot(x - 1.0, y - 1.0, brightness * 0.34, color);
+        self.plot(x + 1.0, y - 1.0, brightness * 0.34, color);
+        self.plot(x - 1.0, y + 1.0, brightness * 0.34, color);
     }
 
+    /// Tiny crisp four-point star sparkle for hero stars & glints.
+    pub fn plot_spark(&mut self, x: f64, y: f64, arm: f64, brightness: f64, color: Rgb) {
+        self.plot_glow(x, y, brightness, color);
+        let steps = (arm.ceil() as usize).max(1);
+        for s in 1..=steps {
+            let f = (1.0 - s as f64 / (steps as f64 + 0.5)) * brightness * 0.82;
+            self.plot(x + s as f64, y, f, color);
+            self.plot(x - s as f64, y, f, color);
+            self.plot(x, y + s as f64 * 0.85, f * 0.9, color);
+            self.plot(x, y - s as f64 * 0.85, f * 0.9, color);
+        }
+    }
+
+    /// Opaque elliptical cutout (for black hole shadow, eclipsing moon, planet limb).
     pub fn erase_ellipse(&mut self, cx: f64, cy: f64, rx: f64, ry: f64) {
         let x0 = (cx - rx - 1.0).floor().max(0.0) as usize;
         let x1 = (cx + rx + 1.0).ceil().min((self.dot_w - 1) as f64) as usize;
@@ -169,6 +239,7 @@ impl DotBuffer {
         }
     }
 
+    /// Thick line segment between two sub-pixel coordinates.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_line(
         &mut self,
@@ -189,6 +260,41 @@ impl DotBuffer {
             }
             let t = (i as f64) / (steps as f64);
             self.plot(x0 + dx * t, y0 + dy * t, brightness, color);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_thick_line(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        thickness: f64,
+        brightness: f64,
+        color: Rgb,
+    ) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = dx.hypot(dy).max(1e-4);
+        let nx = -dy / len;
+        let ny = dx / len;
+        let half = (thickness * 0.5).max(0.0);
+        let layers = (half * 2.0).ceil() as i32;
+        for l in -layers..=layers {
+            let off = (l as f64) * 0.5;
+            if off.abs() <= half {
+                let falloff = 1.0 - (off.abs() / (half + 0.5)) * 0.25;
+                self.draw_line(
+                    x0 + nx * off,
+                    y0 + ny * off,
+                    x1 + nx * off,
+                    y1 + ny * off,
+                    brightness * falloff,
+                    color,
+                    0,
+                );
+            }
         }
     }
 
@@ -219,7 +325,35 @@ impl DotBuffer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_filled_circle(&mut self, cx: f64, cy: f64, r: f64, brightness: f64, color: Rgb) {
+        let x0 = (cx - r).floor().max(0.0) as usize;
+        let x1 = (cx + r).ceil().min((self.dot_w - 1) as f64) as usize;
+        let y0 = (cy - r).floor().max(0.0) as usize;
+        let y1 = (cy + r).ceil().min((self.dot_h - 1) as f64) as usize;
+        let r2 = r * r;
+        for y in y0..=y1 {
+            let dy = y as f64 - cy;
+            for x in x0..=x1 {
+                let dx = x as f64 - cx;
+                if dx * dx + dy * dy <= r2 {
+                    self.plot(x as f64, y as f64, brightness, color);
+                }
+            }
+        }
+    }
+
+    /// Convert dot grid into Braille/ASCII cells, optionally shading foreground brightness toward `bg`.
     pub fn flush(&self, mode: RenderGlyphMode, fallback: Rgb) -> RenderedSceneGrid {
+        self.flush_with_bg(mode, fallback, None)
+    }
+
+    pub fn flush_with_bg(
+        &self,
+        mode: RenderGlyphMode,
+        fallback: Rgb,
+        shade_bg: Option<Rgb>,
+    ) -> RenderedSceneGrid {
         let mut cells = Vec::with_capacity(self.cols * self.rows);
         for r in 0..self.rows {
             let base_y = r * 4;
@@ -235,7 +369,7 @@ impl DotBuffer {
                     for (dx, bit) in bits_row.iter().enumerate() {
                         let idx = row_off + base_x + dx;
                         let b = self.intensity[idx];
-                        if b > 0.12 {
+                        if b > 0.14 {
                             mask |= *bit;
                             sum_b += b;
                             if b > max_b {
@@ -255,10 +389,10 @@ impl DotBuffer {
                         }
                     }
                     RenderGlyphMode::Ascii => {
-                        if sum_b <= 0.12 {
+                        if sum_b <= 0.14 {
                             ' '
                         } else {
-                            let norm = (sum_b / 4.2).min(1.0);
+                            let norm = (sum_b / 4.8).min(1.0);
                             let idx = (norm * (ASCII_RAMP.len() - 1) as f32)
                                 .round()
                                 .clamp(1.0, (ASCII_RAMP.len() - 1) as f32)
@@ -267,13 +401,21 @@ impl DotBuffer {
                         }
                     }
                 };
-                let fg = if best_col >= 0 {
+                let raw_fg = if best_col >= 0 {
                     self.palette
                         .get(best_col as usize)
                         .copied()
                         .unwrap_or(fallback)
                 } else {
                     fallback
+                };
+                let fg = match shade_bg {
+                    Some(bg) if mask > 0 => {
+                        // Gentle gamma so subtle nebulae/stars stay rich and readable on dark terminals.
+                        let weight = 0.28 + 0.72 * (max_b as f64).powf(0.75);
+                        bg.lerp(raw_fg, weight)
+                    }
+                    _ => raw_fg,
                 };
                 cells.push(RenderedCell { ch, fg });
             }

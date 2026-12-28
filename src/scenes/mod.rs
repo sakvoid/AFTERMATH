@@ -382,10 +382,10 @@ pub fn render_scene(
     };
 
     let mut buf = DotBuffer::new(cols, rows);
-    let cx = buf.dot_w as f64 * 0.48;
-    let cy = buf.dot_h as f64 * 0.48;
+    let cx = buf.dot_w as f64 * 0.50;
+    let cy = buf.dot_h as f64 * 0.50;
     let min_dim = (buf.dot_w.min(buf.dot_h)) as f64;
-    let r_core = min_dim * 0.16;
+    let r_core = min_dim * 0.185;
     let clock = time_sec + (signals.scrub_progress - 0.5) * 8.0;
 
     match theme_id {
@@ -421,7 +421,12 @@ pub fn render_scene(
         }
     }
 
-    buf.flush(signals.glyph_mode, palette.primary)
+    let shade_bg = if signals.high_contrast {
+        None
+    } else {
+        Some(palette.bg)
+    };
+    buf.flush_with_bg(signals.glyph_mode, palette.primary, shade_bg)
 }
 
 #[cfg(test)]

@@ -4,14 +4,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::config::render_appearance_toml;
 use crate::policy::sanitise_single_line;
 use crate::replay::ReplayCapability;
 use crate::scenes::braille::Rgb;
-use crate::scenes::{render_scene, theme_definition, ThemeId};
+use crate::scenes::{render_scene, theme_definition, ScenePalette, ThemeId};
 use crate::ui::state::{AppState, AppView, PALETTE_COMMANDS};
 
 fn to_color(rgb: Rgb, no_color: bool) -> Color {
@@ -40,9 +40,48 @@ fn base_style(fg: Rgb, bg: Rgb, no_color: bool) -> Style {
     }
 }
 
-/// Safe text helper: strips ANSI/OSC/CSI control sequences before any terminal draw.
 fn safe(s: &str) -> String {
     sanitise_single_line(s)
+}
+
+fn progress_bar(used: usize, limit: usize, width: usize) -> String {
+    if limit == 0 || width == 0 {
+        return "░".repeat(width);
+    }
+    let filled = ((used as f64 / limit as f64).clamp(0.0, 1.0) * width as f64).round() as usize;
+    format!(
+        "{}{}",
+        "█".repeat(filled),
+        "░".repeat(width.saturating_sub(filled))
+    )
+}
+
+fn scrub_gauge(idx: usize, total: usize, width: usize) -> String {
+    if width < 3 {
+        return "●".to_string();
+    }
+    if total <= 1 {
+        let mid = width / 2;
+        return format!("{}●{}", "─".repeat(mid), "─".repeat(width - mid - 1));
+    }
+    let pos =
+        ((idx.min(total - 1) as f64 / (total - 1) as f64) * (width - 1) as f64).round() as usize;
+    format!("{}●{}", "━".repeat(pos), "─".repeat(width - pos - 1))
+}
+
+fn view_description(v: AppView) -> &'static str {
+    match v {
+        AppView::Start => "Preview scope, exclusions & capture caps",
+        AppView::Investigate => "Pair fail/pass runs & rank candidates",
+        AppView::Timeline => "Scrub checkpoints & inspect ordered events",
+        AppView::Recall => "Search sanitised local incident history",
+        AppView::Review => "Compare file deltas & check outcomes",
+        AppView::Recovery => "Preview conflict-aware inverse patch",
+        AppView::Isolate => "Run bounded container delta debugging",
+        AppView::Verify => "Inspect repeated control evidence",
+        AppView::Export => "Preview sanitised JSON / Markdown report",
+        AppView::Overview => "Session workspace overview",
+    }
 }
 
 /// Pure deterministic frame rendering matching AFTERMATH.md §6 layer order:
@@ -54,15 +93,13 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
     let p = &def.palette;
     let nc = state.no_color;
 
-    // Layer 0: Background fill
-    let bg_block = Block::default().style(base_style(p.text, p.bg, nc));
-    frame.render_widget(bg_block, area);
+    frame.render_widget(Block::default().style(base_style(p.text, p.bg, nc)), area);
 
-    // Handle tiny terminal (<56x20) per §6
+    // Tiny terminal (<56x20)
     if area.width < 56 || area.height < 20 {
         let lines = vec![
             Line::from(Span::styled(
-                "AFTERMATH",
+                "◉ AFTERMATH",
                 fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
@@ -70,13 +107,21 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
                 fg_style(p.muted, nc),
             )),
             Line::from("Resize to >= 78x24 (or 110x36 wide)."),
-            Line::from(format!("View: {} | q: quit | t: theme", state.view.label())),
+            Line::from(format!(
+                "View: {} | [q] quit | [t] theme",
+                state.view.label()
+            )),
         ];
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(Block::default().padding(Padding::uniform(1)))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
         return;
     }
 
-    // Splash sequence (2.4s skippable, consumed on any key)
+    // 2.4s skippable per-theme splash choreography
     if let Some(progress) = state.splash_progress(now) {
         draw_splash(frame, area, state, theme_id, progress);
         return;
@@ -91,8 +136,7 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
         return;
     }
 
-    // Reserve safe outer frame: Header (1), Body (min), Footer (1)
-    // Keep last column safe from auto-wrap on narrow terminals.
+    // Keep last column safe from terminal auto-wrap.
     let safe_area = Rect {
         x: area.x,
         y: area.y,
@@ -114,20 +158,19 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
     let wide = safe_area.width >= 109 && safe_area.height >= 36;
     let compact = safe_area.width >= 77 && safe_area.height >= 24;
     let show_art = state.active_appearance().art && (wide || compact);
-    // Suppress decorative art behind dense code/diff modals.
     let suppress_art = state.show_diff_modal;
 
     if show_art && !suppress_art {
         let art_pct = if state.view == AppView::Timeline {
             if wide {
-                24
+                28
             } else {
-                20
+                22
             }
         } else if wide {
             46
         } else {
-            34
+            36
         };
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -176,7 +219,7 @@ fn draw_splash(
         x: area.x,
         y: area.y,
         width: area.width.saturating_sub(1).max(1),
-        height: area.height.saturating_sub(4).max(1),
+        height: area.height.saturating_sub(5).max(1),
     };
     let grid = render_scene(
         theme_id,
@@ -188,23 +231,35 @@ fn draw_splash(
     );
     blit_scene_grid(frame.buffer_mut(), art_area, &grid, p.bg, nc);
 
-    if progress > 0.72 {
-        let label = format!("AFTERMATH  ·  {} — {}", def.name, def.tagline);
-        let y = area.y + area.height.saturating_sub(3);
-        let x = area.x + area.width.saturating_sub(label.len() as u16) / 2;
+    if progress > 0.65 {
+        let title = "A F T E R M A T H";
+        let sub = format!("{}  ·  {}", def.name, def.tagline);
+        let y_title = area.y + area.height.saturating_sub(4);
+        let x_title = area.x + area.width.saturating_sub(title.len() as u16) / 2;
         frame.buffer_mut().set_string(
-            x,
-            y,
-            &label,
+            x_title,
+            y_title,
+            title,
             fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
         );
+        let y_sub = area.y + area.height.saturating_sub(3);
+        let x_sub = area.x + area.width.saturating_sub(sub.len() as u16) / 2;
+        frame
+            .buffer_mut()
+            .set_string(x_sub, y_sub, &sub, fg_style(p.primary, nc));
     }
-    let skip = "Press any key to skip";
-    let y = area.y + area.height.saturating_sub(1);
-    let x = area.x + area.width.saturating_sub(skip.len() as u16 + 2);
+
+    let bar_w = 24usize.min(area.width.saturating_sub(6) as usize);
+    let bar = progress_bar((progress * 100.0) as usize, 100, bar_w);
+    let y_bar = area.y + area.height.saturating_sub(1);
     frame
         .buffer_mut()
-        .set_string(x, y, skip, fg_style(p.muted, nc));
+        .set_string(area.x + 2, y_bar, &bar, fg_style(p.secondary, nc));
+    let skip = "Press any key to skip";
+    let x_skip = area.x + area.width.saturating_sub(skip.len() as u16 + 2);
+    frame
+        .buffer_mut()
+        .set_string(x_skip, y_bar, skip, fg_style(p.muted, nc));
 }
 
 fn draw_ambient(
@@ -218,7 +273,7 @@ fn draw_ambient(
     let p = &def.palette;
     let nc = state.no_color;
     let time =
-        if state.paused || state.active_appearance().motion == crate::config::MotionMode::Reduced {
+        if state.paused || state.active_appearance().motion != crate::config::MotionMode::Full {
             0.0
         } else {
             now.saturating_duration_since(state.start_time)
@@ -244,24 +299,27 @@ fn draw_ambient(
     let job_note = state
         .active_job
         .as_ref()
-        .map(|j| format!(" | {}", safe(&j.status_line)))
+        .map(|j| format!("  │  {}", safe(&j.status_line)))
         .unwrap_or_default();
     let status = format!(
-        " AMBIENT · {} ({}) · a/Esc exit · t theme · p pause{}",
+        " ◉ AMBIENT · {} ({})  │  {}  │  [a/Esc] Exit  [t] Theme  [p] Pause{}",
         def.name,
         if state.paused { "PAUSED" } else { "LIVE" },
+        def.scrub_hint,
         job_note
     );
-    frame.buffer_mut().set_string(
+    frame.buffer_mut().set_stringn(
         area.x,
         area.y + area.height.saturating_sub(1),
         &status,
-        fg_style(p.muted, nc),
+        area.width.saturating_sub(1) as usize,
+        base_style(p.muted, p.surface, nc),
     );
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let p = &theme_definition(state.active_theme_id()).palette;
+    let def = theme_definition(state.active_theme_id());
+    let p = &def.palette;
     let nc = state.no_color;
     let state_word = if state.active_job.is_some() {
         "REPLAYING"
@@ -280,32 +338,46 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         "REPLAYING" => p.primary,
         _ => p.muted,
     };
+    let runner_chip = match &state.data.replay_capability {
+        ReplayCapability::Available { .. } => (" DOCKER READY ", p.verified),
+        ReplayCapability::Unavailable { .. } => (" REVIEW-ONLY ", p.muted),
+    };
 
     let mut spans = vec![
-        Span::styled(" ◉ ", fg_style(p.primary, nc)),
+        Span::styled(" ◉ ", fg_style(p.primary, nc).add_modifier(Modifier::BOLD)),
         Span::styled(
             "AFTERMATH",
             fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
         ),
+        Span::styled("  │  ", fg_style(p.border, nc)),
+        Span::styled(safe(&state.data.project_alias), fg_style(p.text, nc)),
+        Span::styled("  ", Style::default()),
         Span::styled(
-            format!("  {}  ", safe(&state.data.project_alias)),
-            fg_style(p.muted, nc),
+            format!(" {state_word} "),
+            if nc {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(to_color(p.bg, false))
+                    .bg(to_color(state_col, false))
+                    .add_modifier(Modifier::BOLD)
+            },
         ),
-        Span::styled(
-            format!("[{state_word}]"),
-            fg_style(state_col, nc).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("  ", Style::default()),
+        Span::styled(runner_chip.0, fg_style(runner_chip.1, nc)),
+        Span::styled("  │  ", fg_style(p.border, nc)),
+        Span::styled(def.name.to_uppercase(), fg_style(p.primary, nc)),
     ];
     if state_word == "RECORDING" {
         spans.push(Span::styled(
-            "  Stop: `aftermath stop`",
+            "   Stop: `aftermath stop`",
             fg_style(p.failure, nc),
         ));
     }
     if let Some((toast, _)) = &state.toast {
         spans.push(Span::styled(
             format!("   {}", safe(toast)),
-            fg_style(p.verified, nc),
+            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
         ));
     }
     let bar = Paragraph::new(Line::from(spans)).style(base_style(p.text, p.surface, nc));
@@ -322,13 +394,18 @@ fn draw_scene_panel(
     let def = theme_definition(theme_id);
     let p = &def.palette;
     let nc = state.no_color;
+    let border_col = if state.focused_pane == 0 {
+        p.secondary
+    } else {
+        p.border
+    };
     let block = Block::default()
         .borders(Borders::RIGHT)
-        .border_style(fg_style(p.border, nc))
+        .border_style(fg_style(border_col, nc))
         .style(base_style(p.text, p.bg, nc));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.width < 4 || inner.height < 4 {
+    if inner.width < 6 || inner.height < 6 {
         return;
     }
 
@@ -342,7 +419,7 @@ fn draw_scene_panel(
             .as_secs_f64()
     };
     let signals = state.scene_signals(now);
-    let art_h = inner.height.saturating_sub(1).max(1);
+    let art_h = inner.height.saturating_sub(2).max(1);
     let art_rect = Rect {
         x: inner.x,
         y: inner.y,
@@ -359,20 +436,32 @@ fn draw_scene_panel(
     );
     blit_scene_grid(frame.buffer_mut(), art_rect, &grid, p.bg, nc);
 
-    let caption = format!(
-        "{} · {}",
-        def.name,
-        if state.paused {
-            "paused"
-        } else {
-            def.scrub_hint
-        }
-    );
+    // Elegant subtle divider + caption line underneath the artwork
+    let cap_y = inner.y + inner.height.saturating_sub(2);
+    let div = "─".repeat(inner.width.saturating_sub(2) as usize);
     frame.buffer_mut().set_stringn(
-        inner.x,
-        inner.y + inner.height.saturating_sub(1),
+        inner.x + 1,
+        cap_y,
+        &div,
+        inner.width.saturating_sub(2) as usize,
+        fg_style(p.border, nc),
+    );
+
+    let motion_tag = if state.paused {
+        "PAUSED"
+    } else {
+        match state.active_appearance().motion {
+            crate::config::MotionMode::Full => "LIVE",
+            crate::config::MotionMode::Reduced => "STILL",
+            crate::config::MotionMode::Off => "STATIC",
+        }
+    };
+    let caption = format!(" {} · {}  [{}]", def.name, def.scrub_hint, motion_tag);
+    frame.buffer_mut().set_stringn(
+        inner.x + 1,
+        cap_y + 1,
         &caption,
-        inner.width as usize,
+        inner.width.saturating_sub(2) as usize,
         fg_style(p.muted, nc),
     );
 }
@@ -404,9 +493,9 @@ fn blit_scene_grid(
 }
 
 fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let p = &theme_definition(state.active_theme_id()).palette;
+    let def = theme_definition(state.active_theme_id());
+    let p = &def.palette;
     let nc = state.no_color;
-    let title = format!(" {} ", state.view.label());
     let border_col = if state.focused_pane == 1 {
         p.primary
     } else {
@@ -414,31 +503,42 @@ fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     };
     let block = Block::default()
         .title(Span::styled(
-            title,
+            format!(" {} ", state.view.label()),
             fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(fg_style(border_col, nc))
+        .padding(Padding::new(2, 2, 1, 1))
         .style(base_style(p.text, p.surface, nc));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    if state.view == AppView::Overview {
+        draw_overview_dashboard(frame, inner, state, p, nc);
+        return;
+    }
+
     let mut lines: Vec<Line<'_>> = Vec::new();
     if let Some(warn) = &state.appearance_warning {
         lines.push(Line::from(Span::styled(
-            format!("Config warning: {}", safe(warn)),
+            format!("⚠ Config warning: {}", safe(warn)),
             fg_style(p.verified, nc),
         )));
         lines.push(Line::from(""));
     }
 
     match state.view {
-        AppView::Overview => build_overview_lines(&mut lines, state, p, nc),
+        AppView::Overview => {}
         AppView::Start => build_start_lines(&mut lines, state, p, nc),
-        AppView::Timeline => build_timeline_lines(&mut lines, state, p, nc),
+        AppView::Timeline => build_timeline_lines(&mut lines, state, p, nc, inner.width as usize),
         AppView::Investigate => build_investigate_lines(&mut lines, state, p, nc),
-        AppView::Isolate => build_isolate_lines(&mut lines, state, p, nc),
-        AppView::Verify => build_verify_lines(&mut lines, state, p, nc),
+        AppView::Isolate => build_isolate_lines(&mut lines, state, p, nc, inner.width as usize),
+        AppView::Verify => build_verify_lines(&mut lines, state, p, nc, inner.width as usize),
         AppView::Recall => build_recall_lines(&mut lines, state, p, nc),
         AppView::Review => build_review_lines(&mut lines, state, p, nc),
         AppView::Recovery => build_recovery_lines(&mut lines, state, p, nc),
@@ -448,93 +548,233 @@ fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn build_overview_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+fn draw_overview_dashboard(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    state: &AppState,
+    p: &ScenePalette,
     nc: bool,
 ) {
-    lines.push(Line::from(Span::styled(
-        "Reconstruct a debugging session, isolate a change and verify a fix.",
-        fg_style(p.muted, nc),
-    )));
-    lines.push(Line::from(""));
-    for (idx, item) in AppView::MENU.iter().enumerate() {
-        let selected = idx == state.menu_idx;
-        let prefix = if selected { "▸ " } else { "  " };
-        let style = if selected {
-            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD)
-        } else {
-            fg_style(p.text, nc)
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{prefix}{}", item.label()),
-            style,
-        )));
-    }
-    lines.push(Line::from(""));
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(12),
+            Constraint::Length(6),
+            Constraint::Length(3),
+        ])
+        .split(inner);
 
+    // 1. Wordmark header block
+    let hdr = vec![
+        Line::from(vec![
+            Span::styled(
+                "AFTERMATH",
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   v0.1.0", fg_style(p.muted, nc)),
+        ]),
+        Line::from(Span::styled(
+            "Reconstruct a debugging session, isolate a change and verify a fix.",
+            fg_style(p.muted, nc),
+        )),
+        Line::from(Span::styled(
+            "─".repeat(sections[0].width as usize),
+            fg_style(p.border, nc),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(hdr), sections[0]);
+
+    // 2. Styled selectable workflow menu with accent bars & subtitles
+    let mut menu_lines = Vec::new();
+    for (idx, item) in AppView::MENU.iter().enumerate() {
+        let sel = idx == state.menu_idx;
+        let row_bg = if sel && !nc {
+            to_color(p.surface_elevated, false)
+        } else {
+            to_color(p.surface, nc)
+        };
+        let bar = if sel { "▌ " } else { "  " };
+        let title_line = Line::from(vec![
+            Span::styled(bar, fg_style(p.primary, nc).bg(row_bg)),
+            Span::styled(
+                format!("{:02}  ", idx + 1),
+                fg_style(if sel { p.primary } else { p.muted }, nc).bg(row_bg),
+            ),
+            Span::styled(
+                format!("{:<16}", item.label()),
+                fg_style(if sel { p.highlight } else { p.text }, nc)
+                    .bg(row_bg)
+                    .add_modifier(if sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                if sel { "  ↵ Open" } else { "" },
+                fg_style(p.verified, nc).bg(row_bg),
+            ),
+        ]);
+        let desc_line = Line::from(vec![
+            Span::styled(
+                if sel { "▌     " } else { "      " },
+                fg_style(p.primary, nc).bg(row_bg),
+            ),
+            Span::styled(view_description(*item), fg_style(p.muted, nc).bg(row_bg)),
+        ]);
+        menu_lines.push(title_line);
+        menu_lines.push(desc_line);
+    }
+    frame.render_widget(Paragraph::new(menu_lines), sections[1]);
+
+    // 3. Session & evidence status card
+    let card_block = Block::default()
+        .title(Span::styled(" Session Evidence ", fg_style(p.primary, nc)))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(fg_style(p.border, nc))
+        .padding(Padding::horizontal(1))
+        .style(base_style(p.text, p.surface_elevated, nc));
+    let card_inner = card_block.inner(sections[2]);
+    frame.render_widget(card_block, sections[2]);
+
+    let mut card_lines = Vec::new();
     if let Some(run) = state.data.runs.last() {
-        let ev_label = state
+        let ev = state
             .data
             .isolation
             .as_ref()
             .map(|r| r.evidence.display_label())
             .unwrap_or("Candidate");
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Last run: {} · {} (exit {}) · Evidence: {}",
-                safe(&run.check_name),
-                safe(&run.verdict.to_ascii_uppercase()),
-                run.exit_code,
-                ev_label
+        card_lines.push(Line::from(vec![
+            Span::styled("Last check  ", fg_style(p.muted, nc)),
+            Span::styled(
+                format!(
+                    "{} · {} (exit {})",
+                    safe(&run.check_name),
+                    run.verdict.to_ascii_uppercase(),
+                    run.exit_code
+                ),
+                fg_style(
+                    if run.verdict == "pass" {
+                        p.verified
+                    } else {
+                        p.failure
+                    },
+                    nc,
+                )
+                .add_modifier(Modifier::BOLD),
             ),
-            fg_style(p.verified, nc),
-        )));
+        ]));
+        card_lines.push(Line::from(vec![
+            Span::styled("Evidence    ", fg_style(p.muted, nc)),
+            Span::styled(ev, fg_style(p.primary, nc)),
+        ]));
     } else {
-        lines.push(Line::from(Span::styled(
-            "No recorded check runs yet. Run `aftermath init`, `start`, and `run --check <name>`.",
+        card_lines.push(Line::from(Span::styled(
+            "No recorded check runs in this session yet.",
+            fg_style(p.text, nc),
+        )));
+        card_lines.push(Line::from(Span::styled(
+            "CLI: `aftermath init` -> `start` -> `run --check <name>`",
             fg_style(p.muted, nc),
         )));
     }
-
-    if let ReplayCapability::Unavailable { reason } = &state.data.replay_capability {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("Replay unavailable (review-only mode): {}", safe(reason)),
-            fg_style(p.verified, nc),
-        )));
+    match &state.data.replay_capability {
+        ReplayCapability::Available { image, .. } => {
+            card_lines.push(Line::from(vec![
+                Span::styled("Replay      ", fg_style(p.muted, nc)),
+                Span::styled(
+                    format!("Docker restricted ready ({})", safe(image)),
+                    fg_style(p.verified, nc),
+                ),
+            ]));
+        }
+        ReplayCapability::Unavailable { reason } => {
+            card_lines.push(Line::from(vec![
+                Span::styled("Replay      ", fg_style(p.muted, nc)),
+                Span::styled(
+                    format!("Unavailable · {}", safe(reason)),
+                    fg_style(p.muted, nc),
+                ),
+            ]));
+        }
     }
+    frame.render_widget(
+        Paragraph::new(card_lines).wrap(Wrap { trim: true }),
+        card_inner,
+    );
+
+    // 4. Compact 10-theme swatch strip
+    let active_id = state.active_theme_id();
+    let active_def = theme_definition(active_id);
+    let mut swatch_spans = vec![Span::styled("Themes ", fg_style(p.muted, nc))];
+    for tid in ThemeId::ALL {
+        let td = theme_definition(tid);
+        if nc {
+            swatch_spans.push(Span::raw(if tid == active_id { "[■]" } else { " □ " }));
+        } else {
+            swatch_spans.push(Span::styled(
+                if tid == active_id { "██" } else { "▪▪" },
+                fg_style(td.palette.primary, false),
+            ));
+            swatch_spans.push(Span::raw(" "));
+        }
+    }
+    let strip = vec![
+        Line::from(Span::styled(
+            "─".repeat(sections[3].width as usize),
+            fg_style(p.border, nc),
+        )),
+        Line::from(swatch_spans),
+        Line::from(Span::styled(
+            format!("{}  ·  {}  [t]", active_def.name, active_def.tagline),
+            fg_style(p.muted, nc),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(strip), sections[3]);
 }
 
 fn build_start_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
 ) {
-    lines.push(Line::from(format!(
-        "Project alias: {}",
-        safe(&state.data.project_alias)
-    )));
-    lines.push(Line::from(
-        "Capture mode: explicit checkpoints only (no shell hooks)",
-    ));
-    lines.push(Line::from(format!(
-        "Included paths ({}):",
-        state.data.scope_included.len()
+    lines.push(Line::from(vec![
+        Span::styled("Project alias   ", fg_style(p.muted, nc)),
+        Span::styled(
+            safe(&state.data.project_alias),
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Capture mode    ", fg_style(p.muted, nc)),
+        Span::styled(
+            "Explicit checkpoints only (no shell hooks)",
+            fg_style(p.text, nc),
+        ),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Included tracked files ({}):",
+            state.data.scope_included.len()
+        ),
+        fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
     )));
     for path in state.data.scope_included.iter().take(12) {
         lines.push(Line::from(Span::styled(
             format!("  + {}", safe(path)),
-            fg_style(p.primary, nc),
+            fg_style(p.text, nc),
         )));
     }
     if !state.data.scope_omitted.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(format!(
-            "Excluded by policy ({}):",
-            state.data.scope_omitted.len()
+        lines.push(Line::from(Span::styled(
+            format!("Excluded by policy ({}):", state.data.scope_omitted.len()),
+            fg_style(p.failure, nc).add_modifier(Modifier::BOLD),
         )));
         for (path, reason) in state.data.scope_omitted.iter().take(8) {
             lines.push(Line::from(Span::styled(
@@ -545,7 +785,7 @@ fn build_start_lines<'a>(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Use `aftermath start --label \"...\"` in the CLI to record consent & first snapshot.",
+        "Approve scope via `aftermath start --label \"...\"` (trust stored outside repo).",
         fg_style(p.muted, nc),
     )));
 }
@@ -553,83 +793,127 @@ fn build_start_lines<'a>(
 fn build_timeline_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
+    width: usize,
 ) {
-    let cp_info = if state.data.checkpoints.is_empty() {
-        "No checkpoints".to_string()
-    } else {
-        let cp = &state.data.checkpoints[state.scrub_cp_idx.min(state.data.checkpoints.len() - 1)];
-        format!(
-            "Checkpoint {}/{}: {} ({}) · {}",
-            state.scrub_cp_idx + 1,
-            state.data.checkpoints.len(),
-            safe(&cp.id),
-            safe(&cp.completeness),
-            safe(&cp.label)
-        )
-    };
+    let total_cp = state.data.checkpoints.len();
+    let gauge = scrub_gauge(
+        state.scrub_cp_idx,
+        total_cp,
+        width.saturating_sub(28).clamp(10, 42),
+    );
+    lines.push(Line::from(vec![
+        Span::styled("Scrub  ", fg_style(p.muted, nc)),
+        Span::styled(gauge, fg_style(p.primary, nc)),
+        Span::styled(
+            format!(
+                "  {}/{}",
+                if total_cp == 0 {
+                    0
+                } else {
+                    state.scrub_cp_idx + 1
+                },
+                total_cp
+            ),
+            fg_style(p.highlight, nc),
+        ),
+    ]));
+    if let Some(cp) = state.data.checkpoints.get(state.scrub_cp_idx) {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} · {} · {}",
+                safe(&cp.id),
+                safe(&cp.completeness),
+                safe(&cp.label)
+            ),
+            fg_style(p.verified, nc),
+        )));
+    }
     lines.push(Line::from(Span::styled(
-        format!("{cp_info}  [←/→ read-only scrub]"),
-        fg_style(p.highlight, nc),
+        format!(
+            "Filter failures [f]: {}  ·  [←/→] Read-only scrub  ·  [Enter] Diff",
+            if state.filter_failures { "ON" } else { "OFF" }
+        ),
+        fg_style(p.muted, nc),
     )));
-    lines.push(Line::from(format!(
-        "Filter failures (`f`): {}  |  Enter: diff",
-        if state.filter_failures { "ON" } else { "OFF" }
+    lines.push(Line::from(Span::styled(
+        "─".repeat(width.saturating_sub(2)),
+        fg_style(p.border, nc),
     )));
-    lines.push(Line::from(""));
 
     let events = state.filtered_events();
     if events.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No timeline events match.",
+            "No timeline events recorded yet.",
             fg_style(p.muted, nc),
         )));
         return;
     }
     for (idx, ev) in events.iter().enumerate() {
         let sel = idx == state.selected_event_idx;
-        let marker = if sel { "▸" } else { " " };
-        let col = match ev.verdict.as_deref() {
-            Some("fail") | Some("timeout") => p.failure,
-            Some("pass") => p.verified,
-            _ => p.text,
+        let (node, col) = match ev.verdict.as_deref() {
+            Some("fail") | Some("timeout") => ("◆", p.failure),
+            Some("pass") => ("●", p.verified),
+            _ => ("○", p.primary),
         };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{marker} #{:02} {}  {}  {}",
-                ev.seq,
-                safe(&ev.time.chars().take(19).collect::<String>()),
-                safe(&ev.kind),
-                safe(&ev.summary)
+        let row_bg = if sel && !nc {
+            to_color(p.surface_elevated, false)
+        } else {
+            to_color(p.surface, nc)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                if sel { "▌ " } else { "  " },
+                fg_style(p.primary, nc).bg(row_bg),
             ),
-            if sel {
-                fg_style(col, nc).add_modifier(Modifier::BOLD)
-            } else {
-                fg_style(col, nc)
-            },
-        )));
+            Span::styled(format!("{node} "), fg_style(col, nc).bg(row_bg)),
+            Span::styled(
+                format!(
+                    "#{:02} {} ",
+                    ev.seq,
+                    safe(&ev.time.chars().take(19).collect::<String>())
+                ),
+                fg_style(p.muted, nc).bg(row_bg),
+            ),
+            Span::styled(
+                safe(&ev.summary),
+                fg_style(if sel { p.highlight } else { p.text }, nc)
+                    .bg(row_bg)
+                    .add_modifier(if sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ]));
     }
 }
 
 fn build_investigate_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
 ) {
     if let Some(pair) = &state.data.paired_incident {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Check: {} · Failure exit {} · {}",
-                safe(&pair.check_name),
-                pair.failure_signature.exit,
-                safe(&pair.failure_signature.marker)
+        lines.push(Line::from(vec![
+            Span::styled(
+                "FAIL ",
+                fg_style(p.failure, nc).add_modifier(Modifier::BOLD),
             ),
-            fg_style(p.failure, nc).add_modifier(Modifier::BOLD),
-        )));
+            Span::styled(
+                format!(
+                    "{} · exit {} · {}",
+                    safe(&pair.check_name),
+                    pair.failure_signature.exit,
+                    safe(&pair.failure_signature.marker)
+                ),
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            ),
+        ]));
         lines.push(Line::from(format!(
-            "Fail run: {} ({})  ->  Pass run: {}",
+            "Pair: {} ({})  →  {}",
             safe(&pair.fail_run.id),
             safe(&pair.fail_run.checkpoint_id),
             pair.pass_run
@@ -638,52 +922,67 @@ fn build_investigate_lines<'a>(
                 .unwrap_or_else(|| "OPEN INCIDENT (no matching pass)".to_string())
         )));
         if let Some(prev) = &pair.earlier_pass_run {
-            lines.push(Line::from(format!(
-                "Earlier pass: {} ({})",
-                safe(&prev.id),
-                safe(&prev.checkpoint_id)
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Earlier pass: {} ({})",
+                    safe(&prev.id),
+                    safe(&prev.checkpoint_id)
+                ),
+                fg_style(p.muted, nc),
             )));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Ranked candidates (explanations, no fabricated confidence scores):",
-            fg_style(p.highlight, nc),
+            "Ranked candidates (explanations only — no invented confidence scores):",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
         )));
         for c in &state.data.candidates {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  [{}] {} (+{}/-{}) — {}",
-                    safe(&c.basis),
-                    safe(&c.path),
-                    c.lines_added,
-                    c.lines_removed,
-                    safe(&c.reason)
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  [{:<12}] ", safe(&c.basis)),
+                    fg_style(p.verified, nc),
                 ),
-                fg_style(p.primary, nc),
+                Span::styled(
+                    format!(
+                        "{} (+{}/-{})",
+                        safe(&c.path),
+                        c.lines_added,
+                        c.lines_removed
+                    ),
+                    fg_style(p.highlight, nc),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("                 {}", safe(&c.reason)),
+                fg_style(p.muted, nc),
             )));
         }
         for conf in &pair.confounders {
             lines.push(Line::from(Span::styled(
-                format!("Confounder: {}", safe(conf)),
+                format!("⚠ Confounder: {}", safe(conf)),
                 fg_style(p.verified, nc),
             )));
         }
         for miss in &pair.missing_evidence {
             lines.push(Line::from(Span::styled(
-                format!("Missing evidence: {}", safe(miss)),
+                format!("· Missing evidence: {}", safe(miss)),
                 fg_style(p.muted, nc),
             )));
         }
     } else {
-        lines.push(Line::from("No failing check run recorded to investigate."));
+        lines.push(Line::from(Span::styled(
+            "No failing check run recorded to investigate yet.",
+            fg_style(p.muted, nc),
+        )));
     }
 }
 
 fn build_isolate_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
+    width: usize,
 ) {
     match &state.data.replay_capability {
         ReplayCapability::Available {
@@ -691,17 +990,23 @@ fn build_isolate_lines<'a>(
             image,
             image_id,
         } => {
-            lines.push(Line::from(format!(
-                "Runner: {} · Image: {} ({})",
-                safe(runner_kind),
-                safe(image),
-                safe(&image_id[..image_id.len().min(19)])
-            )));
+            lines.push(Line::from(vec![
+                Span::styled("Runner  ", fg_style(p.muted, nc)),
+                Span::styled(
+                    format!(
+                        "{} · {} ({})",
+                        safe(runner_kind),
+                        safe(image),
+                        safe(&image_id[..image_id.len().min(19)])
+                    ),
+                    fg_style(p.verified, nc),
+                ),
+            ]));
         }
         ReplayCapability::Unavailable { reason } => {
             lines.push(Line::from(Span::styled(
                 format!("Container replay unavailable: {}", safe(reason)),
-                fg_style(p.verified, nc),
+                fg_style(p.failure, nc),
             )));
             lines.push(Line::from(
                 "Unisolated host fallback is strictly disabled. Timeline & review remain usable.",
@@ -711,39 +1016,79 @@ fn build_isolate_lines<'a>(
     lines.push(Line::from(""));
 
     if let Some(job) = &state.active_job {
+        let used = job.live_trials.len();
+        let limit = state
+            .data
+            .pending_isolation
+            .as_ref()
+            .map(|r| r.max_trials)
+            .unwrap_or(24);
+        let bar = progress_bar(used, limit, width.saturating_sub(18).clamp(10, 32));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "REPLAYING  ",
+                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(bar, fg_style(p.primary, nc)),
+            Span::styled(format!("  {used}/{limit}"), fg_style(p.highlight, nc)),
+        ]));
         lines.push(Line::from(Span::styled(
-            format!("ACTIVE: {} (Esc to cancel safely)", safe(&job.status_line)),
-            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+            format!("{}  ·  [Esc] Cancel safely", safe(&job.status_line)),
+            fg_style(p.muted, nc),
         )));
+        lines.push(Line::from(""));
         for t in job.live_trials.iter().rev().take(8) {
-            lines.push(Line::from(format!(
-                "  trial #{} [{}] -> {} ({}ms)",
-                t.id,
-                t.phase.as_str(),
-                t.outcome.as_str(),
-                t.duration_ms
+            let col = if t.outcome.as_str() == "passed" {
+                p.verified
+            } else {
+                p.failure
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  #{:02} [{:<13}] {} ({}ms)",
+                    t.id,
+                    t.phase.as_str(),
+                    t.outcome.as_str(),
+                    t.duration_ms
+                ),
+                fg_style(col, nc),
             )));
         }
     } else if let Some(iso) = &state.data.isolation {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Evidence: {} · Trials {}/{}",
-                iso.evidence.display_label(),
-                iso.trials_used,
-                iso.trials_limit
+        let bar = progress_bar(
+            iso.trials_used,
+            iso.trials_limit,
+            width.saturating_sub(22).clamp(10, 32),
+        );
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{}  ", iso.evidence.display_label()),
+                fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
             ),
-            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
-        )));
+            Span::styled(bar, fg_style(p.verified, nc)),
+            Span::styled(
+                format!("  {}/{}", iso.trials_used, iso.trials_limit),
+                fg_style(p.highlight, nc),
+            ),
+        ]));
+        lines.push(Line::from(""));
         lines.push(Line::from(safe(&iso.reason)));
-        lines.push(Line::from(format!(
-            "Kept: {} | Discarded: {}",
-            iso.candidate_files.join(", "),
-            if iso.discarded_files.is_empty() {
-                "(none)".to_string()
-            } else {
-                iso.discarded_files.join(", ")
-            }
-        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Kept      ", fg_style(p.verified, nc)),
+            Span::styled(iso.candidate_files.join(", "), fg_style(p.highlight, nc)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Discarded ", fg_style(p.muted, nc)),
+            Span::styled(
+                if iso.discarded_files.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    iso.discarded_files.join(", ")
+                },
+                fg_style(p.muted, nc),
+            ),
+        ]));
     } else if state.data.pending_isolation.is_some()
         && matches!(
             state.data.replay_capability,
@@ -764,34 +1109,44 @@ fn build_isolate_lines<'a>(
 fn build_verify_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
+    width: usize,
 ) {
     if let Some(iso) = &state.data.isolation {
         lines.push(Line::from(Span::styled(
             format!(
-                "Verdict: {} ({})",
+                "VERDICT: {} ({})",
                 iso.evidence.display_label(),
                 iso.evidence.as_str()
             ),
             fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
         )));
-        lines.push(Line::from(format!(
-            "Failing control: {}",
-            iso.controls.failing
+        lines.push(Line::from(Span::styled(
+            "─".repeat(width.saturating_sub(2)),
+            fg_style(p.border, nc),
         )));
-        lines.push(Line::from(format!(
-            "Passing control: {}",
-            iso.controls.passing
-        )));
-        lines.push(Line::from(format!(
-            "Subset control:  {}",
-            iso.controls.subset
-        )));
-        lines.push(Line::from(format!(
-            "Empty control:   {}",
-            iso.controls.empty
-        )));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  Failing control  {:<16}", iso.controls.failing),
+                fg_style(p.text, nc),
+            ),
+            Span::styled(
+                format!("Passing control  {}", iso.controls.passing),
+                fg_style(p.text, nc),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  Subset replay    {:<16}", iso.controls.subset),
+                fg_style(p.verified, nc),
+            ),
+            Span::styled(
+                format!("Empty control    {}", iso.controls.empty),
+                fg_style(p.failure, nc),
+            ),
+        ]));
+        lines.push(Line::from(""));
         lines.push(Line::from(format!(
             "One-change minimal: {}",
             if iso.one_change_minimal {
@@ -801,31 +1156,44 @@ fn build_verify_lines<'a>(
             }
         )));
         lines.push(Line::from(""));
-        lines.push(Line::from("Known limits:"));
+        lines.push(Line::from(Span::styled(
+            "Known limits:",
+            fg_style(p.primary, nc),
+        )));
         for l in &iso.limits {
             lines.push(Line::from(Span::styled(
-                format!("  - {}", safe(l)),
+                format!("  · {}", safe(l)),
                 fg_style(p.muted, nc),
             )));
         }
     } else {
-        lines.push(Line::from(
+        lines.push(Line::from(Span::styled(
             "No replay verification recorded yet. Run `aftermath isolate` first.",
-        ));
+            fg_style(p.muted, nc),
+        )));
     }
 }
 
 fn build_recall_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
 ) {
-    lines.push(Line::from(format!(
-        "Search (`/`, Enter done): {}{}",
-        safe(&state.recall_query),
-        if state.recall_typing { "_" } else { "" }
-    )));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Search [/]  ",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "{}{}",
+                safe(&state.recall_query),
+                if state.recall_typing { "▏" } else { "" }
+            ),
+            fg_style(p.highlight, nc),
+        ),
+    ]));
     lines.push(Line::from(Span::styled(
         "Read-only local index (no raw source text; never executes commands).",
         fg_style(p.muted, nc),
@@ -860,7 +1228,7 @@ fn build_recall_lines<'a>(
 fn build_review_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
 ) {
     if let Some(rev) = &state.data.review {
@@ -869,23 +1237,26 @@ fn build_review_lines<'a>(
             fg_style(p.muted, nc),
         )));
         lines.push(Line::from(""));
-        lines.push(Line::from("Check comparisons:"));
+        lines.push(Line::from(Span::styled(
+            "Check comparisons:",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        )));
         for cmp in &rev.check_comparisons {
             lines.push(Line::from(format!(
-                "  {} -> {} ({})",
+                "  {} → {} ({})",
                 safe(&cmp.check_name),
                 safe(&cmp.status),
                 safe(&cmp.note)
             )));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(format!(
-            "Observed file deltas ({}):",
-            rev.changed_files.len()
+        lines.push(Line::from(Span::styled(
+            format!("Observed file deltas ({}):", rev.changed_files.len()),
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
         )));
         for d in &rev.changed_files {
             lines.push(Line::from(format!(
-                "  [{}] {} (+{}/-{})",
+                "  [{:<8}] {} (+{}/-{})",
                 safe(&d.kind),
                 safe(&d.path),
                 d.lines_added,
@@ -900,12 +1271,12 @@ fn build_review_lines<'a>(
 fn build_recovery_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
 ) {
     lines.push(Line::from(Span::styled(
         "Preview only — destructive direct recovery is disabled in v0.1.",
-        fg_style(p.verified, nc),
+        fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
     if state.data.recovery_items.is_empty() {
@@ -929,7 +1300,17 @@ fn build_recovery_lines<'a>(
             )));
         }
         for pline in item.patch_text.lines().take(8) {
-            lines.push(Line::from(format!("  {}", safe(pline))));
+            let lcol = if pline.starts_with('+') {
+                p.verified
+            } else if pline.starts_with('-') {
+                p.failure
+            } else {
+                p.muted
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  {}", safe(pline)),
+                fg_style(lcol, nc),
+            )));
         }
         lines.push(Line::from(""));
     }
@@ -938,12 +1319,12 @@ fn build_recovery_lines<'a>(
 fn build_export_lines<'a>(
     lines: &mut Vec<Line<'a>>,
     state: &'a AppState,
-    p: &crate::scenes::ScenePalette,
+    p: &ScenePalette,
     nc: bool,
 ) {
     lines.push(Line::from(Span::styled(
         "Sanitised teammate export preview (source content omitted by default):",
-        fg_style(p.highlight, nc),
+        fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
     for l in state.data.export_markdown.lines().take(24) {
@@ -972,12 +1353,27 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .as_ref()
         .map(|r| format!("{}/{}", r.trials_used, r.trials_limit))
         .unwrap_or_else(|| "-/24".to_string());
-    let text = format!(
-        " session:{sid} | cp:{cp} | budget:{budget} | t:theme a:ambient p:pause Ctrl+P:cmd ?:help q:quit"
-    );
+
+    let spans = vec![
+        Span::styled(
+            format!(" {sid} · cp:{cp} · {budget}  │  "),
+            fg_style(p.muted, nc),
+        ),
+        Span::styled("[t]", fg_style(p.primary, nc)),
+        Span::styled(" Theme  ", fg_style(p.muted, nc)),
+        Span::styled("[a]", fg_style(p.primary, nc)),
+        Span::styled(" Ambient  ", fg_style(p.muted, nc)),
+        Span::styled("[p]", fg_style(p.primary, nc)),
+        Span::styled(" Pause  ", fg_style(p.muted, nc)),
+        Span::styled("[Ctrl+P]", fg_style(p.primary, nc)),
+        Span::styled(" Cmd  ", fg_style(p.muted, nc)),
+        Span::styled("[?]", fg_style(p.primary, nc)),
+        Span::styled(" Help  ", fg_style(p.muted, nc)),
+        Span::styled("[q]", fg_style(p.primary, nc)),
+        Span::styled(" Quit", fg_style(p.muted, nc)),
+    ];
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(text, fg_style(p.muted, nc))))
-            .style(base_style(p.muted, p.surface, nc)),
+        Paragraph::new(Line::from(spans)).style(base_style(p.muted, p.surface, nc)),
         area,
     );
 }
@@ -1007,13 +1403,13 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let nc = state.no_color;
     let modal = if area.width >= 90 {
         Rect {
-            x: area.x + area.width.saturating_sub(54),
+            x: area.x + area.width.saturating_sub(56),
             y: area.y + 2,
-            width: 52.min(area.width),
-            height: area.height.saturating_sub(4).max(12),
+            width: 54.min(area.width),
+            height: area.height.saturating_sub(4).max(16),
         }
     } else {
-        centered_rect(90, 82, area)
+        centered_rect(92, 86, area)
     };
     frame.render_widget(Clear, modal);
 
@@ -1023,7 +1419,9 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(fg_style(p.primary, nc))
+        .padding(Padding::new(2, 2, 1, 1))
         .style(base_style(p.text, p.surface, nc));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
@@ -1035,46 +1433,75 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             fg_style(p.verified, nc),
         )));
     }
-    lines.push(Line::from(format!(
-        "Filter: {}_",
-        safe(&state.picker.query)
+    lines.push(Line::from(vec![
+        Span::styled("Filter  ", fg_style(p.muted, nc)),
+        Span::styled(
+            format!("{}▏", safe(&state.picker.query)),
+            fg_style(p.highlight, nc),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        fg_style(p.border, nc),
     )));
-    lines.push(Line::from(""));
 
     let filtered = state.picker.filtered_themes();
     for (idx, tid) in filtered.iter().enumerate() {
         let def = theme_definition(*tid);
         let sel = idx == state.picker.cursor;
         let is_saved = state.picker.saved_config.theme == tid.as_str();
-        let saved_mark = if is_saved { " [Saved]" } else { "" };
-        let prefix = if sel { "▸ " } else { "  " };
-        let style = if sel {
-            fg_style(def.palette.highlight, nc).add_modifier(Modifier::BOLD)
+        let row_bg = if sel && !nc {
+            to_color(p.surface_elevated, false)
         } else {
-            fg_style(p.text, nc)
+            to_color(p.surface, nc)
         };
-        lines.push(Line::from(Span::styled(
-            format!("{prefix}{:02} {}{}", idx + 1, def.name, saved_mark),
-            style,
-        )));
+        let saved_mark = if is_saved { "  ✓ Saved" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                if sel { "▌ " } else { "  " },
+                fg_style(def.palette.primary, nc).bg(row_bg),
+            ),
+            Span::styled(format!("{:02} ", idx + 1), fg_style(p.muted, nc).bg(row_bg)),
+            Span::styled("██", fg_style(def.palette.primary, nc).bg(row_bg)),
+            Span::styled("▓", fg_style(def.palette.secondary, nc).bg(row_bg)),
+            Span::styled(
+                format!("  {}", def.name),
+                fg_style(if sel { def.palette.highlight } else { p.text }, nc)
+                    .bg(row_bg)
+                    .add_modifier(if sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(saved_mark, fg_style(p.verified, nc).bg(row_bg)),
+        ]));
         if sel {
             lines.push(Line::from(Span::styled(
-                format!("     {}", def.tagline),
-                fg_style(p.muted, nc),
+                format!("      {}", def.tagline),
+                fg_style(p.muted, nc).bg(row_bg),
             )));
         }
     }
 
     lines.push(Line::from(""));
     let cfg = &state.picker.preview_config;
-    lines.push(Line::from(format!(
-        "Ctrl+M Motion:{}  Ctrl+G Glyphs:{}  Ctrl+H HC:{}  Ctrl+V Art:{}",
-        cfg.motion.as_str(),
-        cfg.glyphs.as_str(),
-        if cfg.high_contrast { "on" } else { "off" },
-        if cfg.art { "on" } else { "off" }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "[Ctrl+M] Motion:{}  [Ctrl+G] Glyphs:{}",
+            cfg.motion.as_str(),
+            cfg.glyphs.as_str()
+        ),
+        fg_style(p.text, nc),
     )));
-    lines.push(Line::from("Ctrl+R Replay splash  ·  Ctrl+O Show TOML"));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "[Ctrl+H] Contrast:{}  [Ctrl+V] Art:{}  [Ctrl+R] Splash",
+            if cfg.high_contrast { "high" } else { "std" },
+            if cfg.art { "on" } else { "off" }
+        ),
+        fg_style(p.text, nc),
+    )));
     if state.picker.show_toml {
         lines.push(Line::from(""));
         for l in render_appearance_toml(cfg).lines() {
@@ -1086,7 +1513,7 @@ fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ or j/k preview · Enter save · Esc cancel",
+        "↑/↓ j/k Preview · Enter Save · Esc Cancel · Ctrl+O TOML",
         fg_style(p.muted, nc),
     )));
 
@@ -1101,15 +1528,20 @@ fn draw_command_palette(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let block = Block::default()
         .title(" Command Palette (Ctrl+P) ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(fg_style(p.primary, nc))
+        .padding(Padding::new(2, 2, 1, 1))
         .style(base_style(p.text, p.surface, nc));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
 
     let q = state.palette.query.trim().to_ascii_lowercase();
     let mut lines = vec![
-        Line::from(format!("> {}_", safe(&state.palette.query))),
-        Line::from(""),
+        Line::from(format!("> {}▏", safe(&state.palette.query))),
+        Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            fg_style(p.border, nc),
+        )),
     ];
     for (idx, (_, label)) in PALETTE_COMMANDS
         .iter()
@@ -1119,13 +1551,20 @@ fn draw_command_palette(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .enumerate()
     {
         let sel = idx == state.palette.cursor;
+        let row_bg = if sel && !nc {
+            to_color(p.surface_elevated, false)
+        } else {
+            to_color(p.surface, nc)
+        };
         lines.push(Line::from(Span::styled(
-            format!("{}{}", if sel { "▸ " } else { "  " }, label),
-            if sel {
-                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD)
-            } else {
-                fg_style(p.text, nc)
-            },
+            format!("{}{}", if sel { "▌ " } else { "  " }, label),
+            fg_style(if sel { p.highlight } else { p.text }, nc)
+                .bg(row_bg)
+                .add_modifier(if sel {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         )));
     }
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1139,7 +1578,9 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let block = Block::default()
         .title(" Keybindings & Safety Notes ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(fg_style(p.primary, nc))
+        .padding(Padding::new(2, 2, 1, 1))
         .style(base_style(p.text, p.surface, nc));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
@@ -1161,12 +1602,14 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 fn draw_diff_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let p = &theme_definition(state.active_theme_id()).palette;
     let nc = state.no_color;
-    let modal = centered_rect(82, 74, area);
+    let modal = centered_rect(84, 76, area);
     frame.render_widget(Clear, modal);
     let block = Block::default()
         .title(" Checkpoint Diff (Read-Only · decorative art suppressed) ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(fg_style(p.primary, nc))
+        .padding(Padding::new(2, 2, 1, 1))
         .style(base_style(p.text, p.surface, nc));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
@@ -1262,13 +1705,11 @@ mod tests {
             false,
             LoadedWorkspaceData::default(),
         );
-        // Simulate splash skipped with Enter -> must NOT fire menu navigation
         state.splash_started_at = Some(Instant::now());
         state.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(state.splash_started_at.is_none());
         assert_eq!(state.view, AppView::Overview);
 
-        // Open theme picker, move down to Supernova, then Esc cancels back to Event Horizon
         state.open_theme_picker();
         state.handle_key(KeyEvent::from(KeyCode::Down));
         assert_eq!(state.active_theme_id(), ThemeId::Supernova);

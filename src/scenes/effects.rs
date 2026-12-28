@@ -23,11 +23,12 @@ pub fn draw_stars(
     for i in 0..count {
         let base_x = rng.next_f64() * w;
         let base_y = rng.next_f64() * h;
-        let bright = 0.25 + rng.next_f64() * 0.65;
-        let twinkle = 0.8 + 0.2 * (clock * (0.4 + rng.next_f64() * 0.7) + (i as f64) * 2.1).sin();
-        let dir = if i % 3 == 0 { 1.0 } else { -0.4 };
+        let bright = 0.2 + rng.next_f64() * 0.72;
+        let twinkle =
+            0.78 + 0.22 * (clock * (0.35 + rng.next_f64() * 0.8) + (i as f64) * 2.1).sin();
+        let dir = if i % 3 == 0 { 1.0 } else { -0.35 };
         let x = (base_x + clock * drift_factor * dir + w * 4.0).rem_euclid(w);
-        let threshold = ((i % 10) as f64) / 10.0;
+        let threshold = ((i % 12) as f64) / 12.0;
         if visibility < threshold {
             continue;
         }
@@ -36,17 +37,21 @@ pub fn draw_stars(
         } else {
             color_dim
         };
-        buf.plot(
-            x,
-            base_y,
-            bright * twinkle * (visibility * 1.4).min(1.0),
-            col,
-        );
+        if i % 23 == 0 && bright > 0.75 {
+            buf.plot_spark(x, base_y, 2.0, bright * twinkle * visibility.min(1.0), col);
+        } else {
+            buf.plot(
+                x,
+                base_y,
+                bright * twinkle * (visibility * 1.3).min(1.0),
+                col,
+            );
+        }
     }
 }
 
 /// Verified gold ring + 4 balanced halo anchor stars ONLY after actual verified replay results,
-/// or a single calm muted rose dashed ring on failure.
+/// or a calm dashed rose failure ring.
 pub fn draw_signal_overlays(
     buf: &mut DotBuffer,
     cx: f64,
@@ -59,57 +64,62 @@ pub fn draw_signal_overlays(
     if signals.evidence == EvidenceLabel::VerifiedForCheck
         || signals.last_verdict == LastVerdict::VerifiedPass
     {
+        let ring_rx = (r * 1.98).min(buf.dot_w as f64 * 0.45);
+        let ring_ry = (r * 1.92).min(buf.dot_h as f64 * 0.45);
         buf.draw_arc(
             cx,
             cy,
-            r * 2.02,
-            r * 1.94,
+            ring_rx,
+            ring_ry,
             0.0,
             PI * 2.0,
-            0.88,
+            0.92,
             verified_color,
-            140,
+            180,
             0.0,
         );
         buf.draw_arc(
             cx,
             cy,
-            r * 2.12,
-            r * 2.04,
+            ring_rx * 1.045,
+            ring_ry * 1.045,
             0.0,
             PI * 2.0,
-            0.28,
+            0.35,
             verified_color,
-            90,
+            120,
             0.0,
         );
-        let angles = [-0.55_f64, 0.65, 2.35, 3.65];
+        let angles = [-0.58_f64, 0.62, 2.38, 3.68];
         let mut anchors = [(0.0, 0.0); 4];
         for (idx, a) in angles.iter().enumerate() {
-            let rx = r * (2.32 + ((idx % 2) as f64) * 0.22);
-            let ry = r * (2.18 + (((idx + 1) % 2) as f64) * 0.16);
+            let rx = (ring_rx * (1.13 + ((idx % 2) as f64) * 0.08)).min(buf.dot_w as f64 * 0.47);
+            let ry =
+                (ring_ry * (1.09 + (((idx + 1) % 2) as f64) * 0.06)).min(buf.dot_h as f64 * 0.47);
             anchors[idx] = (cx + a.cos() * rx, cy + a.sin() * ry);
         }
         for i in 0..4 {
             let a = anchors[i];
             let b = anchors[(i + 1) % 4];
-            buf.draw_line(a.0, a.1, b.0, b.1, 0.34, verified_color, 5);
-            buf.plot_glow(a.0, a.1, 0.92, verified_color);
+            buf.draw_line(a.0, a.1, b.0, b.1, 0.36, verified_color, 5);
+            buf.plot_spark(a.0, a.1, 3.0, 0.98, verified_color);
         }
     } else if signals.last_verdict == LastVerdict::Fail {
-        for i in 0..16 {
-            let a0 = (i as f64 / 16.0) * PI * 2.0;
-            let a1 = a0 + (PI * 2.0) / 26.0;
+        let ring_rx = (r * 1.92).min(buf.dot_w as f64 * 0.44);
+        let ring_ry = (r * 1.88).min(buf.dot_h as f64 * 0.44);
+        for i in 0..18 {
+            let a0 = (i as f64 / 18.0) * PI * 2.0;
+            let a1 = a0 + (PI * 2.0) / 30.0;
             buf.draw_arc(
                 cx,
                 cy,
-                r * 1.98,
-                r * 1.9,
+                ring_rx,
+                ring_ry,
                 a0,
                 a1,
-                0.44,
+                0.48,
                 failure_color,
-                8,
+                10,
                 0.0,
             );
         }
