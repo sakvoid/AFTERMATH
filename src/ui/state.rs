@@ -172,6 +172,7 @@ pub struct HitRegions {
     pub next_theme: Rect,
     pub swatches: Vec<(Rect, ThemeId)>,
     pub menu_rows: Vec<(Rect, usize)>,
+    pub demo_btn: Rect,
 }
 
 pub struct AppState {
@@ -579,6 +580,10 @@ impl AppState {
                     self.trigger_pulse();
                     return true;
                 }
+                if in_rect(hits.demo_btn) && self.view == AppView::Overview {
+                    self.launch_guided_demo();
+                    return true;
+                }
                 for (rect, idx) in hits.menu_rows {
                     if in_rect(rect) && self.view == AppView::Overview {
                         self.focused_pane = 1;
@@ -663,6 +668,29 @@ impl AppState {
     pub fn cancel_theme_picker(&mut self) {
         self.appearance = self.picker.saved_config.clone();
         self.picker.open = false;
+    }
+
+    pub fn launch_guided_demo(&mut self) {
+        self.set_toast("Setting up real 1-min demo...");
+        match crate::cli::setup_and_load_demo(&self.dirs) {
+            Ok((new_data, note)) => {
+                self.scrub_cp_idx = new_data.checkpoints.len().saturating_sub(1);
+                self.manual_scrub = None;
+                self.selected_event_idx = 0;
+                self.data = new_data;
+                self.set_toast(note);
+            }
+            Err(e) => {
+                self.set_toast(format!("Demo error: {}", sanitise_single_line(&e.message)));
+            }
+        }
+    }
+
+    pub fn replay_splash(&mut self) {
+        self.picker.open = false;
+        self.palette.open = false;
+        self.help_open = false;
+        self.splash_started_at = Some(Instant::now());
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -773,6 +801,22 @@ impl AppState {
         match key.code {
             KeyCode::Char('t') => {
                 self.open_theme_picker();
+                return;
+            }
+            KeyCode::Char('d') if self.view == AppView::Overview => {
+                self.launch_guided_demo();
+                return;
+            }
+            KeyCode::Char('i') => {
+                self.view = AppView::Isolate;
+                return;
+            }
+            KeyCode::Char('e') => {
+                self.view = AppView::Export;
+                return;
+            }
+            KeyCode::Char('R') => {
+                self.replay_splash();
                 return;
             }
             KeyCode::Char('[') => {

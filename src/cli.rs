@@ -55,6 +55,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_splash: bool,
 
+    /// Force-play the 2.4s launch splash sequence for this run.
+    #[arg(long, global = true)]
+    pub splash: bool,
+
     /// Use reduced motion (static frame + discrete status updates).
     #[arg(long, global = true)]
     pub reduced_motion: bool,
@@ -266,6 +270,7 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                 json: false,
                 theme: theme.or(cli.theme),
                 no_splash: true,
+                splash: false,
                 reduced_motion: cli.reduced_motion,
                 ascii: cli.ascii,
                 high_contrast: cli.high_contrast,
@@ -1243,6 +1248,7 @@ fn handle_theme(
                 json: false,
                 theme: Some(valid),
                 no_splash: true,
+                splash: false,
                 reduced_motion: cli.reduced_motion,
                 ascii: cli.ascii,
                 high_contrast: cli.high_contrast,
@@ -1317,11 +1323,12 @@ fn build_tui_state(
     let show_splash = !preview_only
         && !cli.no_splash
         && cfg.motion != MotionMode::Off
-        && match cfg.splash {
-            SplashMode::Always => true,
-            SplashMode::Never => false,
-            SplashMode::FirstLaunch => !ui_state.splash_completed,
-        };
+        && (cli.splash
+            || match cfg.splash {
+                SplashMode::Always => true,
+                SplashMode::Never => false,
+                SplashMode::FirstLaunch => !ui_state.splash_completed,
+            });
 
     let data = load_workspace_data(dirs, cwd, &mut warning);
     Ok(AppState::new(
@@ -1336,7 +1343,161 @@ fn build_tui_state(
     ))
 }
 
-fn load_workspace_data(
+/// Create a real self-contained demo session inside `<data_dir>/demo-itinerary`
+/// (only invoked when the user explicitly triggers `[d] Try 1-min demo`).
+/// Never touches any user repository and never fabricates container check results.
+pub fn setup_and_load_demo(dirs: &AppDirs) -> AppResult<(LoadedWorkspaceData, String)> {
+    let demo_repo = dirs.data_dir.join("demo-itinerary");
+    if demo_repo.exists() {
+        let _ = std::fs::remove_dir_all(&demo_repo);
+    }
+    init_itinerary_fixture(&demo_repo)?;
+
+    let cfg = load_project_config(&demo_repo)?;
+    let blobs = BlobStore::open(dirs.blobs_dir())?;
+    blobs.ensure_outside_repo(&demo_repo)?;
+    let store = Store::open(&dirs.db_path())?;
+
+    let root_id = compute_root_id(&demo_repo);
+    if let Some(prev) = store.active_session_for_root(&root_id)? {
+        let _ = stop_session(&store, &prev.id);
+    }
+
+    let docker = DockerRunner::new();
+    let check_def = cfg
+        .checks
+        .get("itinerary")
+        .ok_or_else(|| AppError::invalid("Demo fixture missing itinerary check"))?;
+    let cap = docker.probe_capability(&check_def.runner_image);
+    let (runner_mode, image_id, docker_ready) = match &cap {
+        ReplayCapability::Available {
+            runner_kind,
+            image_id,
+            ..
+        } => (runner_kind.as_str(), image_id.as_str(), true),
+        ReplayCapability::Unavailable { .. } => ("container-unavailable", "unresolved", false),
+    };
+
+    let (session, cp1, _) = start_session(
+        &demo_repo,
+        &cfg,
+        "1-min demo: itinerary cache bug",
+        &store,
+        &blobs,
+        runner_mode,
+        &check_def.runner_image,
+        image_id,
+        &[],
+    )?;
+
+    let check_digest = crate::config::ProjectConfig::check_digest("itinerary", check_def)?;
+    if docker_ready {
+        let f1 = load_checkpoint_bytes(&store.list_entries(&cp1.id)?, &blobs)?;
+        let exec1 = docker.run_trial(
+            &TrialInput {
+                incident_id: format!("demo-fail-{}", session.id),
+                trial_seq: 1,
+                check_name: "itinerary".into(),
+                check: check_def.clone(),
+                expected_failure_exit: 1,
+                expected_failure_marker: check_def.failure_marker.clone(),
+                image_id: image_id.to_string(),
+                files: f1,
+                applied_paths: vec![],
+                extra_sentinels: vec![],
+            },
+            &AtomicBool::new(false),
+        )?;
+        let v1 = if exec1.outcome == TrialOutcome::Passed {
+            "pass"
+        } else {
+            "fail"
+        };
+        let _ = record_run(
+            &store,
+            &session.id,
+            &cp1.id,
+            "itinerary",
+            &check_digest,
+            image_id,
+            v1,
+            exec1.exit_code.unwrap_or(1),
+            exec1.duration_ms,
+            exec1.marker,
+            exec1.note,
+        )?;
+    }
+
+    // Apply the real fix (src/cache.rs) plus an irrelevant comment edit (src/routes.rs).
+    crate::fixture_gen::apply_itinerary_pass_edits(&demo_repo)?;
+    let cp2 = record_checkpoint(
+        &demo_repo,
+        &session,
+        "fixed cache key + harmless comment",
+        &store,
+        &blobs,
+        crate::store::RuntimeFacts {
+            os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            runner_mode: runner_mode.to_string(),
+            runner_image: check_def.runner_image.clone(),
+            image_id: image_id.to_string(),
+            cwd: ".".to_string(),
+            env_present: vec![],
+        },
+        &[],
+    )?;
+
+    if docker_ready {
+        let f2 = load_checkpoint_bytes(&store.list_entries(&cp2.id)?, &blobs)?;
+        let exec2 = docker.run_trial(
+            &TrialInput {
+                incident_id: format!("demo-pass-{}", session.id),
+                trial_seq: 2,
+                check_name: "itinerary".into(),
+                check: check_def.clone(),
+                expected_failure_exit: 1,
+                expected_failure_marker: check_def.failure_marker.clone(),
+                image_id: image_id.to_string(),
+                files: f2,
+                applied_paths: vec![],
+                extra_sentinels: vec![],
+            },
+            &AtomicBool::new(false),
+        )?;
+        let v2 = if exec2.outcome == TrialOutcome::Passed {
+            "pass"
+        } else {
+            "fail"
+        };
+        let _ = record_run(
+            &store,
+            &session.id,
+            &cp2.id,
+            "itinerary",
+            &check_digest,
+            image_id,
+            v2,
+            exec2.exit_code.unwrap_or(0),
+            exec2.duration_ms,
+            exec2.marker,
+            exec2.note,
+        )?;
+    }
+
+    let _ = stop_session(&store, &session.id)?;
+
+    let mut warn = None;
+    let data = load_workspace_data(dirs, &demo_repo, &mut warn);
+    let note = if docker_ready {
+        "✓ Real demo loaded (fail + fix captured in Docker)! Press [i] to find culprit.".to_string()
+    } else {
+        "✓ Demo snapshots loaded (Docker offline — browse Timeline & Review; replay unavailable)."
+            .to_string()
+    };
+    Ok((data, note))
+}
+
+pub fn load_workspace_data(
     dirs: &AppDirs,
     cwd: &Path,
     _warning: &mut Option<String>,

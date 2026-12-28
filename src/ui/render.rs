@@ -71,18 +71,48 @@ fn scrub_gauge(idx: usize, total: usize, width: usize) -> String {
 
 fn view_description(v: AppView) -> &'static str {
     match v {
-        AppView::Start => "Preview scope, exclusions & capture caps",
-        AppView::Investigate => "Pair fail/pass runs & rank candidates",
-        AppView::Timeline => "Scrub checkpoints & inspect ordered events",
-        AppView::Recall => "Search sanitised local incident history",
-        AppView::Review => "Compare file deltas & check outcomes",
-        AppView::Recovery => "Preview conflict-aware inverse patch",
-        AppView::Isolate => "Run bounded container delta debugging",
-        AppView::Verify => "Inspect repeated control evidence",
-        AppView::Export => "Preview sanitised JSON / Markdown report",
-        AppView::Overview => "Session workspace overview",
+        AppView::Start => "Save a safe before/after copy of your code",
+        AppView::Investigate => "See what changed & which file likely broke it",
+        AppView::Timeline => "Step back & forth — never edits your files",
+        AppView::Recall => "Look up past bugs & fixes (never runs commands)",
+        AppView::Review => "Summary of changed files & test results",
+        AppView::Recovery => "Preview how to undo safely (never overwrites)",
+        AppView::Isolate => "Test smaller edits in Docker to find the culprit",
+        AppView::Verify => "See the proof & repeated control checks",
+        AppView::Export => "Clean report ready for Slack, PRs or tickets",
+        AppView::Overview => "Workspace home",
     }
 }
+
+fn view_step_tag(v: AppView) -> &'static str {
+    match v {
+        AppView::Start => "Step 1",
+        AppView::Investigate => "Step 2",
+        AppView::Timeline => "History",
+        AppView::Recall => "Search",
+        AppView::Review => "Summary",
+        AppView::Recovery => "Undo",
+        _ => "",
+    }
+}
+
+fn friendly_evidence(ev: &str) -> &'static str {
+    match ev {
+        "verified_for_check" => "Proved for this check (removing it broke it again)",
+        "reproduced" => "Bug re-confirmed in a clean container",
+        "candidate" => "Possible cause — not yet proved by replay",
+        "observed" => "Recorded only — no cause claimed yet",
+        _ => "Not enough proof yet (inconclusive)",
+    }
+}
+
+/// 3-line crisp geometric block wordmark decoded during the 2.4s launch splash.
+const SPLASH_BANNER: [&str; 3] = [
+    "▄▀█ █▀▀ ▀█▀ █▀▀ █▀█ █▀▄▀█ ▄▀█ ▀█▀ █ █",
+    "█▀█ █▀   █  ██▄ █▀▄ █ ▀ █ █▀█  █  █▀█",
+    "▀ ▀ ▀    ▀  ▀▀▀ ▀ ▀ ▀   ▀ ▀ ▀  ▀  ▀ ▀",
+];
+const BRAILLE_SCRAMBLE: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
 
 /// Pure deterministic frame rendering matching AFTERMATH.md §6 layer order:
 /// background -> art -> content -> status -> modal.
@@ -144,6 +174,7 @@ pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
         h.next_theme = Rect::default();
         h.swatches.clear();
         h.menu_rows.clear();
+        h.demo_btn = Rect::default();
     }
 
     // Keep last column safe from terminal auto-wrap.
@@ -223,14 +254,21 @@ fn draw_splash(
     let def = theme_definition(theme_id);
     let p = &def.palette;
     let nc = state.no_color;
+    let idx_1 = ThemeId::ALL
+        .iter()
+        .position(|t| *t == theme_id)
+        .unwrap_or(0)
+        + 1;
+
     let mut signals = state.scene_signals(Instant::now());
     signals.splash_progress = Some(progress);
 
+    // Phase 1: full-bleed live theme geometry plays its own 2.4s opening gesture.
     let art_area = Rect {
         x: area.x,
         y: area.y,
         width: area.width.saturating_sub(1).max(1),
-        height: area.height.saturating_sub(5).max(1),
+        height: area.height.saturating_sub(1).max(1),
     };
     let grid = render_scene(
         theme_id,
@@ -242,35 +280,175 @@ fn draw_splash(
     );
     blit_scene_grid(frame.buffer_mut(), art_area, &grid, p.bg, nc);
 
-    if progress > 0.65 {
-        let title = "A F T E R M A T H";
-        let sub = format!("{}  ·  {}", def.name, def.tagline);
-        let y_title = area.y + area.height.saturating_sub(4);
-        let x_title = area.x + area.width.saturating_sub(title.len() as u16) / 2;
-        frame.buffer_mut().set_string(
-            x_title,
-            y_title,
-            title,
-            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
-        );
-        let y_sub = area.y + area.height.saturating_sub(3);
-        let x_sub = area.x + area.width.saturating_sub(sub.len() as u16) / 2;
-        frame
-            .buffer_mut()
-            .set_string(x_sub, y_sub, &sub, fg_style(p.primary, nc));
+    let buf = frame.buffer_mut();
+
+    // Precision kinetic corner viewfinder brackets expanding cleanly to viewport edges.
+    let inset_x = ((1.0 - (progress * 3.0).min(1.0)) * 8.0).round() as u16;
+    let inset_y = ((1.0 - (progress * 3.0).min(1.0)) * 3.0).round() as u16;
+    let bx0 = art_area.x + inset_x.min(art_area.width / 4);
+    let bx1 = art_area.x
+        + art_area
+            .width
+            .saturating_sub(1 + inset_x.min(art_area.width / 4));
+    let by0 = art_area.y + inset_y.min(art_area.height / 4);
+    let by1 = art_area.y
+        + art_area
+            .height
+            .saturating_sub(2 + inset_y.min(art_area.height / 4));
+    if bx1 > bx0 + 10 && by1 > by0 + 4 {
+        let br_style = fg_style(p.primary, nc);
+        buf.set_string(bx0, by0, "╭───", br_style);
+        buf.set_string(bx1.saturating_sub(3), by0, "───╮", br_style);
+        buf.set_string(bx0, by1, "╰───", br_style);
+        buf.set_string(bx1.saturating_sub(3), by1, "───╯", br_style);
     }
 
-    let bar_w = 24usize.min(area.width.saturating_sub(6) as usize);
-    let bar = progress_bar((progress * 100.0) as usize, 100, bar_w);
+    // Top telemetry strip (subtle local-first badge + active scene tag).
+    if progress > 0.14 && art_area.width >= 48 {
+        let left_tag = " INIT  local · no cloud · read-only working tree ";
+        let right_tag = format!(" [ {} · {}/10 ] ", def.name.to_uppercase(), idx_1);
+        buf.set_stringn(
+            bx0 + 2,
+            by0,
+            left_tag,
+            art_area.width.saturating_sub(20) as usize,
+            base_style(p.muted, p.bg, nc),
+        );
+        let rx = bx1.saturating_sub(right_tag.len() as u16 + 2);
+        if rx > bx0 + left_tag.len() as u16 / 2 {
+            buf.set_string(
+                rx,
+                by0,
+                &right_tag,
+                base_style(p.highlight, p.bg, nc).add_modifier(Modifier::BOLD),
+            );
+        }
+    }
+
+    // Subtle horizontal scanline sweep during reveal phase (0.20..0.72).
+    if (0.20..0.72).contains(&progress) && !nc {
+        let scan_t = (progress - 0.20) / 0.52;
+        let scan_y = art_area.y + (scan_t * art_area.height as f64) as u16;
+        if scan_y < art_area.y + art_area.height.saturating_sub(1) {
+            for x in art_area.x..art_area.x + art_area.width {
+                if let Some(cell) = buf.cell_mut((x, scan_y)) {
+                    cell.set_fg(to_color(p.highlight, false));
+                }
+            }
+        }
+    }
+
+    // Phase 3 (0.38..1.00): Scrambling Braille-to-block wordmark plaque docked smoothly over lower center.
+    if progress > 0.36 {
+        let decode_t = ((progress - 0.36) / 0.42).clamp(0.0, 1.0);
+        let use_banner = art_area.width >= 52 && art_area.height >= 14;
+        let card_w: u16 = if use_banner { 50 } else { 30 };
+        let card_h: u16 = if use_banner { 8 } else { 5 };
+        let cx = art_area.x + art_area.width.saturating_sub(card_w) / 2;
+        let cy = art_area.y + art_area.height.saturating_sub(card_h + 3);
+        let card = Rect {
+            x: cx,
+            y: cy,
+            width: card_w.min(art_area.width),
+            height: card_h.min(art_area.height),
+        };
+        frame.render_widget(Clear, card);
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(fg_style(
+                    if decode_t >= 0.99 {
+                        p.verified
+                    } else {
+                        p.primary
+                    },
+                    nc,
+                ))
+                .style(base_style(p.text, p.bg, nc)),
+            card,
+        );
+
+        let b = frame.buffer_mut();
+        if use_banner {
+            let max_chars = SPLASH_BANNER[0].chars().count();
+            for (row_idx, line_text) in SPLASH_BANNER.iter().enumerate() {
+                let mut rendered = String::with_capacity(line_text.len());
+                for (ci, ch) in line_text.chars().enumerate() {
+                    let threshold = ci as f64 / max_chars.max(1) as f64;
+                    if ch == ' ' {
+                        rendered.push(' ');
+                    } else if decode_t >= threshold {
+                        rendered.push(ch);
+                    } else {
+                        let spin = ((progress * 42.0) as usize + ci + row_idx * 3)
+                            % BRAILLE_SCRAMBLE.len();
+                        rendered.push(BRAILLE_SCRAMBLE[spin]);
+                    }
+                }
+                let col = if row_idx == 0 {
+                    p.highlight
+                } else if row_idx == 1 {
+                    p.primary
+                } else {
+                    p.secondary
+                };
+                let lx = card.x + card.width.saturating_sub(37) / 2;
+                b.set_string(
+                    lx,
+                    card.y + 1 + row_idx as u16,
+                    &rendered,
+                    fg_style(col, nc).add_modifier(Modifier::BOLD),
+                );
+            }
+            if progress > 0.62 {
+                let promise = "Find the exact file that fixed your bug.";
+                let px = card.x + card.width.saturating_sub(promise.len() as u16) / 2;
+                b.set_string(px, card.y + 5, promise, fg_style(p.text, nc));
+            }
+            if progress > 0.78 {
+                let steps = "1 Record bug  →  2 Record fix  →  3 Prove";
+                let sw = unicode_width::UnicodeWidthStr::width(steps) as u16;
+                let sx = card.x + card.width.saturating_sub(sw) / 2;
+                b.set_string(
+                    sx.max(card.x + 1),
+                    card.y + 6,
+                    steps,
+                    fg_style(p.verified, nc),
+                );
+            }
+        } else {
+            let title = "◉ AFTERMATH";
+            let tx = card.x + card.width.saturating_sub(title.len() as u16) / 2;
+            b.set_string(
+                tx,
+                card.y + 1,
+                title,
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            );
+            let sub = "Find the file that fixed it";
+            let sx = card.x + card.width.saturating_sub(sub.len() as u16) / 2;
+            b.set_string(sx, card.y + 3, sub, fg_style(p.muted, nc));
+        }
+    }
+
+    // Bottom progress rail + skip prompt
+    let bar_w = 28usize.min(area.width.saturating_sub(28).max(8) as usize);
+    let filled = (progress.clamp(0.0, 1.0) * bar_w as f64).round() as usize;
+    let bar = format!(
+        "{}{}{}",
+        "━".repeat(filled),
+        if filled < bar_w { "╸" } else { "" },
+        "─".repeat(bar_w.saturating_sub(filled + usize::from(filled < bar_w)))
+    );
     let y_bar = area.y + area.height.saturating_sub(1);
-    frame
-        .buffer_mut()
-        .set_string(area.x + 2, y_bar, &bar, fg_style(p.secondary, nc));
-    let skip = "Press any key to skip";
+    let bf = frame.buffer_mut();
+    bf.set_string(area.x + 2, y_bar, &bar, fg_style(p.primary, nc));
+    let skip = "[Any key] Skip  ·  [Shift+R] Replay anytime";
     let x_skip = area.x + area.width.saturating_sub(skip.len() as u16 + 2);
-    frame
-        .buffer_mut()
-        .set_string(x_skip, y_bar, skip, fg_style(p.muted, nc));
+    if x_skip > area.x + 3 + bar_w as u16 {
+        bf.set_string(x_skip, y_bar, skip, fg_style(p.muted, nc));
+    }
 }
 
 fn draw_ambient(
@@ -661,29 +839,75 @@ fn draw_overview_dashboard(
     p: &ScenePalette,
     nc: bool,
 ) {
+    let has_session = state.data.session.is_some();
+    let has_fail = state
+        .data
+        .runs
+        .iter()
+        .any(|r| r.verdict == "fail" || r.verdict == "timeout");
+    let has_pass = state.data.runs.iter().any(|r| r.verdict == "pass");
+    let has_iso = state.data.isolation.is_some();
+    let step1_done = has_session && has_fail && has_pass;
+    let step2_done = has_iso;
+
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(12),
             Constraint::Length(6),
+            Constraint::Min(12),
             Constraint::Length(3),
         ])
         .split(inner);
 
-    // 1. Wordmark header block
+    // 1. Friendly 3-step progress bar so anyone understands AFTERMATH in 2 seconds.
+    let s1 = if step1_done {
+        "✓ 1 Save bug & fix"
+    } else {
+        "● 1 Save bug & fix"
+    };
+    let s2 = if step2_done {
+        "✓ 2 Find culprit"
+    } else if step1_done {
+        "● 2 Find culprit"
+    } else {
+        "○ 2 Find culprit"
+    };
+    let s3 = if step2_done {
+        "● 3 Share proof"
+    } else {
+        "○ 3 Share proof"
+    };
     let hdr = vec![
+        Line::from(Span::styled(
+            "Find the exact file that fixed your bug — safe & local.",
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        )),
         Line::from(vec![
             Span::styled(
-                "AFTERMATH",
-                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+                s1,
+                fg_style(if step1_done { p.verified } else { p.primary }, nc),
             ),
-            Span::styled("   v0.1.0", fg_style(p.muted, nc)),
+            Span::styled("  →  ", fg_style(p.muted, nc)),
+            Span::styled(
+                s2,
+                fg_style(
+                    if step2_done {
+                        p.verified
+                    } else if step1_done {
+                        p.primary
+                    } else {
+                        p.muted
+                    },
+                    nc,
+                ),
+            ),
+            Span::styled("  →  ", fg_style(p.muted, nc)),
+            Span::styled(
+                s3,
+                fg_style(if step2_done { p.primary } else { p.muted }, nc),
+            ),
         ]),
-        Line::from(Span::styled(
-            "Reconstruct a debugging session, isolate a change and verify a fix.",
-            fg_style(p.muted, nc),
-        )),
         Line::from(Span::styled(
             "─".repeat(sections[0].width as usize),
             fg_style(p.border, nc),
@@ -691,7 +915,94 @@ fn draw_overview_dashboard(
     ];
     frame.render_widget(Paragraph::new(hdr), sections[0]);
 
-    // 2. Styled selectable workflow menu with accent bars & subtitles
+    // 2. Plain-English "Start Here / Next Step" card with clickable 1-min Demo button!
+    let next_block = Block::default()
+        .title(Span::styled(
+            " What to do next ",
+            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(fg_style(
+            if !has_session || (step1_done && !step2_done) {
+                p.primary
+            } else {
+                p.border
+            },
+            nc,
+        ))
+        .padding(Padding::horizontal(1))
+        .style(base_style(p.text, p.surface_elevated, nc));
+    let next_inner = next_block.inner(sections[1]);
+    frame.render_widget(next_block, sections[1]);
+
+    let (next_msg, action_line) = if !has_session {
+        (
+            "New here? Try a real 1-min demo bug (safe temp repo).",
+            " [d] Try 1-min demo ",
+        )
+    } else if state
+        .data
+        .session
+        .as_ref()
+        .is_some_and(|s| s.state == "RECORDING")
+        && !has_fail
+    {
+        (
+            "Recording active! Run your failing test with `aftermath run --check <name>`.",
+            " Waiting for first failing check ",
+        )
+    } else if has_fail && !has_pass {
+        (
+            "Bug captured! Fix it in your editor, save a snapshot, and re-run the check.",
+            " CLI: aftermath checkpoint -> run -> stop ",
+        )
+    } else if step1_done && !step2_done {
+        (
+            "Bug and fix captured! Ready to test smaller edits inside Docker.",
+            " [i] Find culprit now  (locked-down Docker container) ",
+        )
+    } else if let Some(iso) = &state.data.isolation {
+        (
+            friendly_evidence(iso.evidence.as_str()),
+            " [e] Preview clean shareable report  ·  [d] Reload demo ",
+        )
+    } else {
+        (
+            "Browse your snapshots in Timeline, or press [d] for a fresh demo.",
+            " [d] Try 1-min demo  ·  [?] Full guide ",
+        )
+    };
+
+    let next_lines = vec![
+        Line::from(Span::styled(next_msg, fg_style(p.text, nc))),
+        Line::from(""),
+        Line::from(Span::styled(
+            action_line,
+            if !nc {
+                Style::default()
+                    .fg(to_color(p.bg, false))
+                    .bg(to_color(p.verified, false))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            },
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(next_lines).wrap(Wrap { trim: true }),
+        next_inner,
+    );
+    if !has_session || !step2_done {
+        state.hits.borrow_mut().demo_btn = Rect {
+            x: next_inner.x,
+            y: next_inner.y + 2,
+            width: 24.min(next_inner.width),
+            height: 1,
+        };
+    }
+
+    // 3. Styled plain-English menu (spec names preserved + clear step tag & description)
     let mut menu_lines = Vec::new();
     for (idx, item) in AppView::MENU.iter().enumerate() {
         let sel = idx == state.menu_idx;
@@ -708,7 +1019,7 @@ fn draw_overview_dashboard(
                 fg_style(if sel { p.primary } else { p.muted }, nc).bg(row_bg),
             ),
             Span::styled(
-                format!("{:<16}", item.label()),
+                format!("{:<15}", item.label()),
                 fg_style(if sel { p.highlight } else { p.text }, nc)
                     .bg(row_bg)
                     .add_modifier(if sel {
@@ -718,7 +1029,11 @@ fn draw_overview_dashboard(
                     }),
             ),
             Span::styled(
-                if sel { "  ↵ Open" } else { "" },
+                format!("{:<9}", view_step_tag(*item)),
+                fg_style(p.muted, nc).bg(row_bg),
+            ),
+            Span::styled(
+                if sel { " ↵ Open" } else { "" },
                 fg_style(p.verified, nc).bg(row_bg),
             ),
         ]);
@@ -735,125 +1050,45 @@ fn draw_overview_dashboard(
     {
         let mut hits = state.hits.borrow_mut();
         for idx in 0..AppView::MENU.len() {
-            let y = sections[1].y + (idx as u16) * 2;
-            if y < sections[1].y + sections[1].height {
+            let y = sections[2].y + (idx as u16) * 2;
+            if y < sections[2].y + sections[2].height {
                 hits.menu_rows.push((
                     Rect {
-                        x: sections[1].x,
+                        x: sections[2].x,
                         y,
-                        width: sections[1].width,
-                        height: 2.min((sections[1].y + sections[1].height).saturating_sub(y)),
+                        width: sections[2].width,
+                        height: 2.min((sections[2].y + sections[2].height).saturating_sub(y)),
                     },
                     idx,
                 ));
             }
         }
     }
-    frame.render_widget(Paragraph::new(menu_lines), sections[1]);
+    frame.render_widget(Paragraph::new(menu_lines), sections[2]);
 
-    // 3. Session & evidence status card
-    let card_block = Block::default()
-        .title(Span::styled(" Session Evidence ", fg_style(p.primary, nc)))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(fg_style(p.border, nc))
-        .padding(Padding::horizontal(1))
-        .style(base_style(p.text, p.surface_elevated, nc));
-    let card_inner = card_block.inner(sections[2]);
-    frame.render_widget(card_block, sections[2]);
-
-    let mut card_lines = Vec::new();
-    if let Some(run) = state.data.runs.last() {
-        let ev = state
-            .data
-            .isolation
-            .as_ref()
-            .map(|r| r.evidence.display_label())
-            .unwrap_or("Candidate");
-        card_lines.push(Line::from(vec![
-            Span::styled("Last check  ", fg_style(p.muted, nc)),
-            Span::styled(
-                format!(
-                    "{} · {} (exit {})",
-                    safe(&run.check_name),
-                    run.verdict.to_ascii_uppercase(),
-                    run.exit_code
-                ),
-                fg_style(
-                    if run.verdict == "pass" {
-                        p.verified
-                    } else {
-                        p.failure
-                    },
-                    nc,
-                )
-                .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        card_lines.push(Line::from(vec![
-            Span::styled("Evidence    ", fg_style(p.muted, nc)),
-            Span::styled(ev, fg_style(p.primary, nc)),
-        ]));
-    } else {
-        card_lines.push(Line::from(Span::styled(
-            "No recorded check runs in this session yet.",
-            fg_style(p.text, nc),
-        )));
-        card_lines.push(Line::from(Span::styled(
-            "CLI: `aftermath init` -> `start` -> `run --check <name>`",
-            fg_style(p.muted, nc),
-        )));
-    }
-    match &state.data.replay_capability {
-        ReplayCapability::Available { image, .. } => {
-            card_lines.push(Line::from(vec![
-                Span::styled("Replay      ", fg_style(p.muted, nc)),
-                Span::styled(
-                    format!("Docker restricted ready ({})", safe(image)),
-                    fg_style(p.verified, nc),
-                ),
-            ]));
-        }
-        ReplayCapability::Unavailable { reason } => {
-            card_lines.push(Line::from(vec![
-                Span::styled("Replay      ", fg_style(p.muted, nc)),
-                Span::styled(
-                    format!("Unavailable · {}", safe(reason)),
-                    fg_style(p.muted, nc),
-                ),
-            ]));
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(card_lines).wrap(Wrap { trim: true }),
-        card_inner,
-    );
-
-    // 4. Compact 10-theme swatch strip
-    let active_id = state.active_theme_id();
-    let active_def = theme_definition(active_id);
-    let mut swatch_spans = vec![Span::styled("Themes ", fg_style(p.muted, nc))];
-    for tid in ThemeId::ALL {
-        let td = theme_definition(tid);
-        if nc {
-            swatch_spans.push(Span::raw(if tid == active_id { "[■]" } else { " □ " }));
-        } else {
-            swatch_spans.push(Span::styled(
-                if tid == active_id { "██" } else { "▪▪" },
-                fg_style(td.palette.primary, false),
-            ));
-            swatch_spans.push(Span::raw(" "));
-        }
-    }
+    // 4. Compact status strip (last run + Docker readiness + splash replay hint)
+    let runner_short = match &state.data.replay_capability {
+        ReplayCapability::Available { .. } => "Docker ready",
+        ReplayCapability::Unavailable { .. } => "Docker offline (browse mode)",
+    };
+    let last_short = state
+        .data
+        .runs
+        .last()
+        .map(|r| format!("Last check: {} ({})", safe(&r.check_name), r.verdict))
+        .unwrap_or_else(|| "No checks recorded yet".to_string());
     let strip = vec![
         Line::from(Span::styled(
             "─".repeat(sections[3].width as usize),
             fg_style(p.border, nc),
         )),
-        Line::from(swatch_spans),
         Line::from(Span::styled(
-            format!("{}  ·  {}  [t]", active_def.name, active_def.tagline),
+            format!("{last_short}  ·  {runner_short}"),
             fg_style(p.muted, nc),
+        )),
+        Line::from(Span::styled(
+            "[d] Demo · [i] Culprit · [e] Export · [R] Splash · [?] Guide",
+            fg_style(p.primary, nc),
         )),
     ];
     frame.render_widget(Paragraph::new(strip), sections[3]);
@@ -1238,49 +1473,49 @@ fn build_verify_lines<'a>(
 ) {
     if let Some(iso) = &state.data.isolation {
         lines.push(Line::from(Span::styled(
-            format!(
-                "VERDICT: {} ({})",
-                iso.evidence.display_label(),
-                iso.evidence.as_str()
-            ),
+            friendly_evidence(iso.evidence.as_str()),
             fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("Evidence label: {}", iso.evidence.as_str()),
+            fg_style(p.muted, nc),
         )));
         lines.push(Line::from(Span::styled(
             "─".repeat(width.saturating_sub(2)),
             fg_style(p.border, nc),
         )));
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  Failing control  {:<16}", iso.controls.failing),
-                fg_style(p.text, nc),
-            ),
-            Span::styled(
-                format!("Passing control  {}", iso.controls.passing),
-                fg_style(p.text, nc),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  Subset replay    {:<16}", iso.controls.subset),
-                fg_style(p.verified, nc),
-            ),
-            Span::styled(
-                format!("Empty control    {}", iso.controls.empty),
-                fg_style(p.failure, nc),
-            ),
-        ]));
+        lines.push(Line::from(Span::styled(
+            "What our 4 clean-container checks showed:",
+            fg_style(p.primary, nc),
+        )));
+        lines.push(Line::from(format!(
+            "  · Original bug still failed:    {}",
+            iso.controls.failing
+        )));
+        lines.push(Line::from(format!(
+            "  · Full fix still passed:        {}",
+            iso.controls.passing
+        )));
+        lines.push(Line::from(format!(
+            "  · Small fix alone passed:       {}",
+            iso.controls.subset
+        )));
+        lines.push(Line::from(format!(
+            "  · Without fix it failed again:  {}",
+            iso.controls.empty
+        )));
         lines.push(Line::from(""));
         lines.push(Line::from(format!(
-            "One-change minimal: {}",
+            "Removing any single file breaks it? {}",
             if iso.one_change_minimal {
-                "yes (local check)"
+                "Yes (locally minimal)"
             } else {
-                "no / not proven"
+                "Not proved within budget"
             }
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Known limits:",
+            "Limits to keep in mind:",
             fg_style(p.primary, nc),
         )));
         for l in &iso.limits {
@@ -1289,6 +1524,11 @@ fn build_verify_lines<'a>(
                 fg_style(p.muted, nc),
             )));
         }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Press [e] to preview a clean report you can share.",
+            fg_style(p.verified, nc),
+        )));
     } else {
         lines.push(Line::from(Span::styled(
             "No replay verification recorded yet. Run `aftermath isolate` first.",
@@ -1458,43 +1698,39 @@ fn build_export_lines<'a>(
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let p = &theme_definition(state.active_theme_id()).palette;
     let nc = state.no_color;
-    let sid = state
-        .data
-        .session
-        .as_ref()
-        .map(|s| s.id.as_str())
-        .unwrap_or("none");
-    let cp = state
-        .data
-        .checkpoints
-        .get(state.scrub_cp_idx)
-        .map(|c| c.id.as_str())
-        .unwrap_or("-");
-    let budget = state
-        .data
-        .isolation
-        .as_ref()
-        .map(|r| format!("{}/{}", r.trials_used, r.trials_limit))
-        .unwrap_or_else(|| "-/24".to_string());
-
-    let spans = vec![
-        Span::styled(
-            format!(" {sid} · cp:{cp} · {budget}  │  "),
-            fg_style(p.muted, nc),
-        ),
-        Span::styled("[1-0/‹›]", fg_style(p.primary, nc)),
-        Span::styled(" Theme  ", fg_style(p.muted, nc)),
-        Span::styled("[Space]", fg_style(p.primary, nc)),
-        Span::styled(" Pulse  ", fg_style(p.muted, nc)),
-        Span::styled("[s]", fg_style(p.primary, nc)),
-        Span::styled(" Save  ", fg_style(p.muted, nc)),
-        Span::styled("[t]", fg_style(p.primary, nc)),
-        Span::styled(" Picker  ", fg_style(p.muted, nc)),
-        Span::styled("[Tab]", fg_style(p.primary, nc)),
-        Span::styled(" Pane  ", fg_style(p.muted, nc)),
-        Span::styled("[q]", fg_style(p.primary, nc)),
-        Span::styled(" Quit", fg_style(p.muted, nc)),
-    ];
+    let spans = if state.view == AppView::Overview {
+        vec![
+            Span::styled(" [↑/↓]", fg_style(p.primary, nc)),
+            Span::styled(" Move  ", fg_style(p.muted, nc)),
+            Span::styled("[↵]", fg_style(p.primary, nc)),
+            Span::styled(" Open  ", fg_style(p.muted, nc)),
+            Span::styled("[d]", fg_style(p.primary, nc)),
+            Span::styled(" Demo  ", fg_style(p.muted, nc)),
+            Span::styled("[1-0]", fg_style(p.primary, nc)),
+            Span::styled(" Theme  ", fg_style(p.muted, nc)),
+            Span::styled("[R]", fg_style(p.primary, nc)),
+            Span::styled(" Splash  ", fg_style(p.muted, nc)),
+            Span::styled("[?]", fg_style(p.primary, nc)),
+            Span::styled(" Guide  ", fg_style(p.muted, nc)),
+            Span::styled("[q]", fg_style(p.primary, nc)),
+            Span::styled(" Quit", fg_style(p.muted, nc)),
+        ]
+    } else {
+        vec![
+            Span::styled(" [Esc]", fg_style(p.primary, nc)),
+            Span::styled(" Back  ", fg_style(p.muted, nc)),
+            Span::styled("[Tab]", fg_style(p.primary, nc)),
+            Span::styled(" Switch pane  ", fg_style(p.muted, nc)),
+            Span::styled("[1-0]", fg_style(p.primary, nc)),
+            Span::styled(" Theme  ", fg_style(p.muted, nc)),
+            Span::styled("[i]", fg_style(p.primary, nc)),
+            Span::styled(" Find culprit  ", fg_style(p.muted, nc)),
+            Span::styled("[?]", fg_style(p.primary, nc)),
+            Span::styled(" Guide  ", fg_style(p.muted, nc)),
+            Span::styled("[q]", fg_style(p.primary, nc)),
+            Span::styled(" Quit", fg_style(p.muted, nc)),
+        ]
+    };
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(base_style(p.muted, p.surface, nc)),
         area,
@@ -1708,16 +1944,27 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let lines = vec![
-        Line::from("t         Theme & Appearance picker (live preview)"),
-        Line::from("a / p     Ambient art mode / Pause animation"),
-        Line::from("Ctrl+P    Command palette"),
-        Line::from("/         Recall search"),
-        Line::from("Tab       Cycle focused pane"),
-        Line::from("← / →     Read-only checkpoint scrub (Timeline)"),
-        Line::from("f / Enter Filter failures / Inspect diff"),
-        Line::from("Esc / q   Cancel active replay or exit"),
+        Line::from(Span::styled(
+            "1. How AFTERMATH works",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  [d] Load a safe 1-min demo bug   [i] Find culprit in Docker"),
+        Line::from("  [e] Export clean shareable report  (never includes source)"),
         Line::from(""),
-        Line::from("Scrubbing never modifies files or runs commands."),
+        Line::from(Span::styled(
+            "2. Left Theme Canvas (live & interactive)",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  1-9, 0 or [ / ] or click pills   Switch all 10 live scenes"),
+        Line::from("  Drag / scroll on artwork         Scrub time backward/forward"),
+        Line::from("  Space · s · R · t                Pulse · Save · Splash · Picker"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "3. Safety Guarantee",
+            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Browsing or scrubbing NEVER edits your files or runs commands."),
+        Line::from("  Press [Esc] or [?] to close this guide."),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }

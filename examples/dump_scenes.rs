@@ -8,21 +8,27 @@ use std::time::Instant;
 
 fn main() {
     let target = std::env::args().nth(1).unwrap_or_else(|| "all".into());
-    if target == "frame" {
+    if target == "frame" || target == "splash" {
         let tmp = std::env::temp_dir().join("aftermath-ui-inspect");
-        let state = AppState::new(
+        let mut state = AppState::new(
             AppDirs::from_root(&tmp),
             AppearanceConfig::default(),
             None,
             None,
             false,
             AppView::Overview,
-            false,
+            target == "splash",
             LoadedWorkspaceData::default(),
         );
+        let now = if target == "splash" {
+            let start = Instant::now();
+            state.splash_started_at = Some(start);
+            start + std::time::Duration::from_millis(1900)
+        } else {
+            Instant::now()
+        };
         let mut term = Terminal::new(TestBackend::new(136, 42)).unwrap();
-        term.draw(|f| draw_frame(f, &state, Instant::now()))
-            .unwrap();
+        term.draw(|f| draw_frame(f, &state, now)).unwrap();
         let buf = term.backend().buffer();
         for y in 0..buf.area.height {
             let mut row = String::new();
