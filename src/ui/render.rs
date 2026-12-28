@@ -1,0 +1,1292 @@
+use std::time::Instant;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::config::render_appearance_toml;
+use crate::policy::sanitise_single_line;
+use crate::replay::ReplayCapability;
+use crate::scenes::braille::Rgb;
+use crate::scenes::{render_scene, theme_definition, ThemeId};
+use crate::ui::state::{AppState, AppView, PALETTE_COMMANDS};
+
+fn to_color(rgb: Rgb, no_color: bool) -> Color {
+    if no_color {
+        Color::Reset
+    } else {
+        Color::Rgb(rgb.r, rgb.g, rgb.b)
+    }
+}
+
+fn fg_style(rgb: Rgb, no_color: bool) -> Style {
+    if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(Color::Rgb(rgb.r, rgb.g, rgb.b))
+    }
+}
+
+fn base_style(fg: Rgb, bg: Rgb, no_color: bool) -> Style {
+    if no_color {
+        Style::default()
+    } else {
+        Style::default()
+            .fg(Color::Rgb(fg.r, fg.g, fg.b))
+            .bg(Color::Rgb(bg.r, bg.g, bg.b))
+    }
+}
+
+/// Safe text helper: strips ANSI/OSC/CSI control sequences before any terminal draw.
+fn safe(s: &str) -> String {
+    sanitise_single_line(s)
+}
+
+/// Pure deterministic frame rendering matching AFTERMATH.md §6 layer order:
+/// background -> art -> content -> status -> modal.
+pub fn draw_frame(frame: &mut Frame<'_>, state: &AppState, now: Instant) {
+    let area = frame.area();
+    let theme_id = state.active_theme_id();
+    let def = theme_definition(theme_id);
+    let p = &def.palette;
+    let nc = state.no_color;
+
+    // Layer 0: Background fill
+    let bg_block = Block::default().style(base_style(p.text, p.bg, nc));
+    frame.render_widget(bg_block, area);
+
+    // Handle tiny terminal (<56x20) per §6
+    if area.width < 56 || area.height < 20 {
+        let lines = vec![
+            Line::from(Span::styled(
+                "AFTERMATH",
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!("Terminal {}x{} is below 56x20.", area.width, area.height),
+                fg_style(p.muted, nc),
+            )),
+            Line::from("Resize to >= 78x24 (or 110x36 wide)."),
+            Line::from(format!("View: {} | q: quit | t: theme", state.view.label())),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+        return;
+    }
+
+    // Splash sequence (2.4s skippable, consumed on any key)
+    if let Some(progress) = state.splash_progress(now) {
+        draw_splash(frame, area, state, theme_id, progress);
+        return;
+    }
+
+    // Full-screen ambient art mode
+    if state.ambient_mode {
+        draw_ambient(frame, area, state, theme_id, now);
+        if state.picker.open {
+            draw_theme_picker(frame, area, state);
+        }
+        return;
+    }
+
+    // Reserve safe outer frame: Header (1), Body (min), Footer (1)
+    // Keep last column safe from auto-wrap on narrow terminals.
+    let safe_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width.saturating_sub(1).max(1),
+        height: area.height,
+    };
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(safe_area);
+
+    draw_header(frame, rows[0], state);
+
+    let wide = safe_area.width >= 109 && safe_area.height >= 36;
+    let compact = safe_area.width >= 77 && safe_area.height >= 24;
+    let show_art = state.active_appearance().art && (wide || compact);
+    // Suppress decorative art behind dense code/diff modals.
+    let suppress_art = state.show_diff_modal;
+
+    if show_art && !suppress_art {
+        let art_pct = if state.view == AppView::Timeline {
+            if wide {
+                24
+            } else {
+                20
+            }
+        } else if wide {
+            46
+        } else {
+            34
+        };
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(art_pct),
+                Constraint::Percentage(100 - art_pct),
+            ])
+            .split(rows[1]);
+        draw_scene_panel(frame, cols[0], state, theme_id, now);
+        draw_content_panel(frame, cols[1], state);
+    } else {
+        draw_content_panel(frame, rows[1], state);
+    }
+
+    draw_footer(frame, rows[2], state);
+
+    // Modals (highest layer)
+    if state.show_diff_modal {
+        draw_diff_modal(frame, safe_area, state);
+    }
+    if state.palette.open {
+        draw_command_palette(frame, safe_area, state);
+    }
+    if state.help_open {
+        draw_help_modal(frame, safe_area, state);
+    }
+    if state.picker.open {
+        draw_theme_picker(frame, safe_area, state);
+    }
+}
+
+fn draw_splash(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    theme_id: ThemeId,
+    progress: f64,
+) {
+    let def = theme_definition(theme_id);
+    let p = &def.palette;
+    let nc = state.no_color;
+    let mut signals = state.scene_signals(Instant::now());
+    signals.splash_progress = Some(progress);
+
+    let art_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width.saturating_sub(1).max(1),
+        height: area.height.saturating_sub(4).max(1),
+    };
+    let grid = render_scene(
+        theme_id,
+        art_area.width as usize,
+        art_area.height as usize,
+        progress * 2.4,
+        state.active_appearance().seed,
+        &signals,
+    );
+    blit_scene_grid(frame.buffer_mut(), art_area, &grid, p.bg, nc);
+
+    if progress > 0.72 {
+        let label = format!("AFTERMATH  ·  {} — {}", def.name, def.tagline);
+        let y = area.y + area.height.saturating_sub(3);
+        let x = area.x + area.width.saturating_sub(label.len() as u16) / 2;
+        frame.buffer_mut().set_string(
+            x,
+            y,
+            &label,
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        );
+    }
+    let skip = "Press any key to skip";
+    let y = area.y + area.height.saturating_sub(1);
+    let x = area.x + area.width.saturating_sub(skip.len() as u16 + 2);
+    frame
+        .buffer_mut()
+        .set_string(x, y, skip, fg_style(p.muted, nc));
+}
+
+fn draw_ambient(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    theme_id: ThemeId,
+    now: Instant,
+) {
+    let def = theme_definition(theme_id);
+    let p = &def.palette;
+    let nc = state.no_color;
+    let time =
+        if state.paused || state.active_appearance().motion == crate::config::MotionMode::Reduced {
+            0.0
+        } else {
+            now.saturating_duration_since(state.start_time)
+                .as_secs_f64()
+        };
+    let signals = state.scene_signals(now);
+    let art_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width.saturating_sub(1).max(1),
+        height: area.height.saturating_sub(1).max(1),
+    };
+    let grid = render_scene(
+        theme_id,
+        art_area.width as usize,
+        art_area.height as usize,
+        time,
+        state.active_appearance().seed,
+        &signals,
+    );
+    blit_scene_grid(frame.buffer_mut(), art_area, &grid, p.bg, nc);
+
+    let job_note = state
+        .active_job
+        .as_ref()
+        .map(|j| format!(" | {}", safe(&j.status_line)))
+        .unwrap_or_default();
+    let status = format!(
+        " AMBIENT · {} ({}) · a/Esc exit · t theme · p pause{}",
+        def.name,
+        if state.paused { "PAUSED" } else { "LIVE" },
+        job_note
+    );
+    frame.buffer_mut().set_string(
+        area.x,
+        area.y + area.height.saturating_sub(1),
+        &status,
+        fg_style(p.muted, nc),
+    );
+}
+
+fn draw_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let p = &theme_definition(state.active_theme_id()).palette;
+    let nc = state.no_color;
+    let state_word = if state.active_job.is_some() {
+        "REPLAYING"
+    } else if state
+        .data
+        .session
+        .as_ref()
+        .is_some_and(|s| s.state == "RECORDING")
+    {
+        "RECORDING"
+    } else {
+        "IDLE"
+    };
+    let state_col = match state_word {
+        "RECORDING" => p.failure,
+        "REPLAYING" => p.primary,
+        _ => p.muted,
+    };
+
+    let mut spans = vec![
+        Span::styled(" ◉ ", fg_style(p.primary, nc)),
+        Span::styled(
+            "AFTERMATH",
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}  ", safe(&state.data.project_alias)),
+            fg_style(p.muted, nc),
+        ),
+        Span::styled(
+            format!("[{state_word}]"),
+            fg_style(state_col, nc).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if state_word == "RECORDING" {
+        spans.push(Span::styled(
+            "  Stop: `aftermath stop`",
+            fg_style(p.failure, nc),
+        ));
+    }
+    if let Some((toast, _)) = &state.toast {
+        spans.push(Span::styled(
+            format!("   {}", safe(toast)),
+            fg_style(p.verified, nc),
+        ));
+    }
+    let bar = Paragraph::new(Line::from(spans)).style(base_style(p.text, p.surface, nc));
+    frame.render_widget(bar, area);
+}
+
+fn draw_scene_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    theme_id: ThemeId,
+    now: Instant,
+) {
+    let def = theme_definition(theme_id);
+    let p = &def.palette;
+    let nc = state.no_color;
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(fg_style(p.border, nc))
+        .style(base_style(p.text, p.bg, nc));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 4 || inner.height < 4 {
+        return;
+    }
+
+    let anim_time = if state.paused
+        || !state.window_focused
+        || state.active_appearance().motion != crate::config::MotionMode::Full
+    {
+        0.0
+    } else {
+        now.saturating_duration_since(state.start_time)
+            .as_secs_f64()
+    };
+    let signals = state.scene_signals(now);
+    let art_h = inner.height.saturating_sub(1).max(1);
+    let art_rect = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: art_h,
+    };
+    let grid = render_scene(
+        theme_id,
+        art_rect.width as usize,
+        art_rect.height as usize,
+        anim_time,
+        state.active_appearance().seed,
+        &signals,
+    );
+    blit_scene_grid(frame.buffer_mut(), art_rect, &grid, p.bg, nc);
+
+    let caption = format!(
+        "{} · {}",
+        def.name,
+        if state.paused {
+            "paused"
+        } else {
+            def.scrub_hint
+        }
+    );
+    frame.buffer_mut().set_stringn(
+        inner.x,
+        inner.y + inner.height.saturating_sub(1),
+        &caption,
+        inner.width as usize,
+        fg_style(p.muted, nc),
+    );
+}
+
+fn blit_scene_grid(
+    buf: &mut Buffer,
+    area: Rect,
+    grid: &crate::scenes::braille::RenderedSceneGrid,
+    bg: Rgb,
+    no_color: bool,
+) {
+    let max_rows = (area.height as usize).min(grid.rows);
+    let max_cols = (area.width as usize).min(grid.cols);
+    for r in 0..max_rows {
+        for c in 0..max_cols {
+            let cell = &grid.cells[r * grid.cols + c];
+            if let Some(buf_cell) = buf.cell_mut((area.x + c as u16, area.y + r as u16)) {
+                buf_cell.set_char(cell.ch);
+                if no_color {
+                    buf_cell.set_fg(Color::Reset).set_bg(Color::Reset);
+                } else {
+                    buf_cell
+                        .set_fg(to_color(cell.fg, false))
+                        .set_bg(to_color(bg, false));
+                }
+            }
+        }
+    }
+}
+
+fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let p = &theme_definition(state.active_theme_id()).palette;
+    let nc = state.no_color;
+    let title = format!(" {} ", state.view.label());
+    let border_col = if state.focused_pane == 1 {
+        p.primary
+    } else {
+        p.border
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(fg_style(border_col, nc))
+        .style(base_style(p.text, p.surface, nc));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if let Some(warn) = &state.appearance_warning {
+        lines.push(Line::from(Span::styled(
+            format!("Config warning: {}", safe(warn)),
+            fg_style(p.verified, nc),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    match state.view {
+        AppView::Overview => build_overview_lines(&mut lines, state, p, nc),
+        AppView::Start => build_start_lines(&mut lines, state, p, nc),
+        AppView::Timeline => build_timeline_lines(&mut lines, state, p, nc),
+        AppView::Investigate => build_investigate_lines(&mut lines, state, p, nc),
+        AppView::Isolate => build_isolate_lines(&mut lines, state, p, nc),
+        AppView::Verify => build_verify_lines(&mut lines, state, p, nc),
+        AppView::Recall => build_recall_lines(&mut lines, state, p, nc),
+        AppView::Review => build_review_lines(&mut lines, state, p, nc),
+        AppView::Recovery => build_recovery_lines(&mut lines, state, p, nc),
+        AppView::Export => build_export_lines(&mut lines, state, p, nc),
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn build_overview_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    lines.push(Line::from(Span::styled(
+        "Reconstruct a debugging session, isolate a change and verify a fix.",
+        fg_style(p.muted, nc),
+    )));
+    lines.push(Line::from(""));
+    for (idx, item) in AppView::MENU.iter().enumerate() {
+        let selected = idx == state.menu_idx;
+        let prefix = if selected { "▸ " } else { "  " };
+        let style = if selected {
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD)
+        } else {
+            fg_style(p.text, nc)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{prefix}{}", item.label()),
+            style,
+        )));
+    }
+    lines.push(Line::from(""));
+
+    if let Some(run) = state.data.runs.last() {
+        let ev_label = state
+            .data
+            .isolation
+            .as_ref()
+            .map(|r| r.evidence.display_label())
+            .unwrap_or("Candidate");
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Last run: {} · {} (exit {}) · Evidence: {}",
+                safe(&run.check_name),
+                safe(&run.verdict.to_ascii_uppercase()),
+                run.exit_code,
+                ev_label
+            ),
+            fg_style(p.verified, nc),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "No recorded check runs yet. Run `aftermath init`, `start`, and `run --check <name>`.",
+            fg_style(p.muted, nc),
+        )));
+    }
+
+    if let ReplayCapability::Unavailable { reason } = &state.data.replay_capability {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Replay unavailable (review-only mode): {}", safe(reason)),
+            fg_style(p.verified, nc),
+        )));
+    }
+}
+
+fn build_start_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    lines.push(Line::from(format!(
+        "Project alias: {}",
+        safe(&state.data.project_alias)
+    )));
+    lines.push(Line::from(
+        "Capture mode: explicit checkpoints only (no shell hooks)",
+    ));
+    lines.push(Line::from(format!(
+        "Included paths ({}):",
+        state.data.scope_included.len()
+    )));
+    for path in state.data.scope_included.iter().take(12) {
+        lines.push(Line::from(Span::styled(
+            format!("  + {}", safe(path)),
+            fg_style(p.primary, nc),
+        )));
+    }
+    if !state.data.scope_omitted.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            "Excluded by policy ({}):",
+            state.data.scope_omitted.len()
+        )));
+        for (path, reason) in state.data.scope_omitted.iter().take(8) {
+            lines.push(Line::from(Span::styled(
+                format!("  - {} ({})", safe(path), safe(reason)),
+                fg_style(p.muted, nc),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Use `aftermath start --label \"...\"` in the CLI to record consent & first snapshot.",
+        fg_style(p.muted, nc),
+    )));
+}
+
+fn build_timeline_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    let cp_info = if state.data.checkpoints.is_empty() {
+        "No checkpoints".to_string()
+    } else {
+        let cp = &state.data.checkpoints[state.scrub_cp_idx.min(state.data.checkpoints.len() - 1)];
+        format!(
+            "Checkpoint {}/{}: {} ({}) · {}",
+            state.scrub_cp_idx + 1,
+            state.data.checkpoints.len(),
+            safe(&cp.id),
+            safe(&cp.completeness),
+            safe(&cp.label)
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        format!("{cp_info}  [←/→ read-only scrub]"),
+        fg_style(p.highlight, nc),
+    )));
+    lines.push(Line::from(format!(
+        "Filter failures (`f`): {}  |  Enter: diff",
+        if state.filter_failures { "ON" } else { "OFF" }
+    )));
+    lines.push(Line::from(""));
+
+    let events = state.filtered_events();
+    if events.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No timeline events match.",
+            fg_style(p.muted, nc),
+        )));
+        return;
+    }
+    for (idx, ev) in events.iter().enumerate() {
+        let sel = idx == state.selected_event_idx;
+        let marker = if sel { "▸" } else { " " };
+        let col = match ev.verdict.as_deref() {
+            Some("fail") | Some("timeout") => p.failure,
+            Some("pass") => p.verified,
+            _ => p.text,
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{marker} #{:02} {}  {}  {}",
+                ev.seq,
+                safe(&ev.time.chars().take(19).collect::<String>()),
+                safe(&ev.kind),
+                safe(&ev.summary)
+            ),
+            if sel {
+                fg_style(col, nc).add_modifier(Modifier::BOLD)
+            } else {
+                fg_style(col, nc)
+            },
+        )));
+    }
+}
+
+fn build_investigate_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    if let Some(pair) = &state.data.paired_incident {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Check: {} · Failure exit {} · {}",
+                safe(&pair.check_name),
+                pair.failure_signature.exit,
+                safe(&pair.failure_signature.marker)
+            ),
+            fg_style(p.failure, nc).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(format!(
+            "Fail run: {} ({})  ->  Pass run: {}",
+            safe(&pair.fail_run.id),
+            safe(&pair.fail_run.checkpoint_id),
+            pair.pass_run
+                .as_ref()
+                .map(|r| format!("{} ({})", safe(&r.id), safe(&r.checkpoint_id)))
+                .unwrap_or_else(|| "OPEN INCIDENT (no matching pass)".to_string())
+        )));
+        if let Some(prev) = &pair.earlier_pass_run {
+            lines.push(Line::from(format!(
+                "Earlier pass: {} ({})",
+                safe(&prev.id),
+                safe(&prev.checkpoint_id)
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Ranked candidates (explanations, no fabricated confidence scores):",
+            fg_style(p.highlight, nc),
+        )));
+        for c in &state.data.candidates {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  [{}] {} (+{}/-{}) — {}",
+                    safe(&c.basis),
+                    safe(&c.path),
+                    c.lines_added,
+                    c.lines_removed,
+                    safe(&c.reason)
+                ),
+                fg_style(p.primary, nc),
+            )));
+        }
+        for conf in &pair.confounders {
+            lines.push(Line::from(Span::styled(
+                format!("Confounder: {}", safe(conf)),
+                fg_style(p.verified, nc),
+            )));
+        }
+        for miss in &pair.missing_evidence {
+            lines.push(Line::from(Span::styled(
+                format!("Missing evidence: {}", safe(miss)),
+                fg_style(p.muted, nc),
+            )));
+        }
+    } else {
+        lines.push(Line::from("No failing check run recorded to investigate."));
+    }
+}
+
+fn build_isolate_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    match &state.data.replay_capability {
+        ReplayCapability::Available {
+            runner_kind,
+            image,
+            image_id,
+        } => {
+            lines.push(Line::from(format!(
+                "Runner: {} · Image: {} ({})",
+                safe(runner_kind),
+                safe(image),
+                safe(&image_id[..image_id.len().min(19)])
+            )));
+        }
+        ReplayCapability::Unavailable { reason } => {
+            lines.push(Line::from(Span::styled(
+                format!("Container replay unavailable: {}", safe(reason)),
+                fg_style(p.verified, nc),
+            )));
+            lines.push(Line::from(
+                "Unisolated host fallback is strictly disabled. Timeline & review remain usable.",
+            ));
+        }
+    }
+    lines.push(Line::from(""));
+
+    if let Some(job) = &state.active_job {
+        lines.push(Line::from(Span::styled(
+            format!("ACTIVE: {} (Esc to cancel safely)", safe(&job.status_line)),
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        )));
+        for t in job.live_trials.iter().rev().take(8) {
+            lines.push(Line::from(format!(
+                "  trial #{} [{}] -> {} ({}ms)",
+                t.id,
+                t.phase.as_str(),
+                t.outcome.as_str(),
+                t.duration_ms
+            )));
+        }
+    } else if let Some(iso) = &state.data.isolation {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Evidence: {} · Trials {}/{}",
+                iso.evidence.display_label(),
+                iso.trials_used,
+                iso.trials_limit
+            ),
+            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(safe(&iso.reason)));
+        lines.push(Line::from(format!(
+            "Kept: {} | Discarded: {}",
+            iso.candidate_files.join(", "),
+            if iso.discarded_files.is_empty() {
+                "(none)".to_string()
+            } else {
+                iso.discarded_files.join(", ")
+            }
+        )));
+    } else {
+        lines.push(Line::from(
+            "Run `aftermath isolate latest --budget 24` to execute bounded container replay.",
+        ));
+    }
+}
+
+fn build_verify_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    if let Some(iso) = &state.data.isolation {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Verdict: {} ({})",
+                iso.evidence.display_label(),
+                iso.evidence.as_str()
+            ),
+            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(format!(
+            "Failing control: {}",
+            iso.controls.failing
+        )));
+        lines.push(Line::from(format!(
+            "Passing control: {}",
+            iso.controls.passing
+        )));
+        lines.push(Line::from(format!(
+            "Subset control:  {}",
+            iso.controls.subset
+        )));
+        lines.push(Line::from(format!(
+            "Empty control:   {}",
+            iso.controls.empty
+        )));
+        lines.push(Line::from(format!(
+            "One-change minimal: {}",
+            if iso.one_change_minimal {
+                "yes (local check)"
+            } else {
+                "no / not proven"
+            }
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from("Known limits:"));
+        for l in &iso.limits {
+            lines.push(Line::from(Span::styled(
+                format!("  - {}", safe(l)),
+                fg_style(p.muted, nc),
+            )));
+        }
+    } else {
+        lines.push(Line::from(
+            "No replay verification recorded yet. Run `aftermath isolate` first.",
+        ));
+    }
+}
+
+fn build_recall_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    lines.push(Line::from(format!(
+        "Search (`/`, Enter done): {}{}",
+        safe(&state.recall_query),
+        if state.recall_typing { "_" } else { "" }
+    )));
+    lines.push(Line::from(Span::styled(
+        "Read-only local index (no raw source text; never executes commands).",
+        fg_style(p.muted, nc),
+    )));
+    lines.push(Line::from(""));
+    let items = state.filtered_recall();
+    if items.is_empty() {
+        lines.push(Line::from(
+            "No matching prior incidents in local recall index.",
+        ));
+        return;
+    }
+    for r in items.iter().take(12) {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} · {} · {} · {} · {}",
+                safe(&r.date),
+                safe(&r.project_alias),
+                safe(&r.error_marker),
+                safe(&r.evidence),
+                safe(&r.candidate_files.join(", "))
+            ),
+            fg_style(p.primary, nc),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("   {}", safe(&r.context_summary)),
+            fg_style(p.muted, nc),
+        )));
+    }
+}
+
+fn build_review_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    if let Some(rev) = &state.data.review {
+        lines.push(Line::from(Span::styled(
+            safe(&rev.authorship_note),
+            fg_style(p.muted, nc),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from("Check comparisons:"));
+        for cmp in &rev.check_comparisons {
+            lines.push(Line::from(format!(
+                "  {} -> {} ({})",
+                safe(&cmp.check_name),
+                safe(&cmp.status),
+                safe(&cmp.note)
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(format!(
+            "Observed file deltas ({}):",
+            rev.changed_files.len()
+        )));
+        for d in &rev.changed_files {
+            lines.push(Line::from(format!(
+                "  [{}] {} (+{}/-{})",
+                safe(&d.kind),
+                safe(&d.path),
+                d.lines_added,
+                d.lines_removed
+            )));
+        }
+    } else {
+        lines.push(Line::from("No session review available yet."));
+    }
+}
+
+fn build_recovery_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    lines.push(Line::from(Span::styled(
+        "Preview only — destructive direct recovery is disabled in v0.1.",
+        fg_style(p.verified, nc),
+    )));
+    lines.push(Line::from(""));
+    if state.data.recovery_items.is_empty() {
+        lines.push(Line::from("No inverse patch delta between checkpoints."));
+        return;
+    }
+    for item in &state.data.recovery_items {
+        let col = if item.status == "clean" {
+            p.primary
+        } else {
+            p.failure
+        };
+        lines.push(Line::from(Span::styled(
+            format!("[{}] {}", safe(&item.status), safe(&item.path)),
+            fg_style(col, nc).add_modifier(Modifier::BOLD),
+        )));
+        if let Some(reason) = &item.conflict_reason {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", safe(reason)),
+                fg_style(p.failure, nc),
+            )));
+        }
+        for pline in item.patch_text.lines().take(8) {
+            lines.push(Line::from(format!("  {}", safe(pline))));
+        }
+        lines.push(Line::from(""));
+    }
+}
+
+fn build_export_lines<'a>(
+    lines: &mut Vec<Line<'a>>,
+    state: &'a AppState,
+    p: &crate::scenes::ScenePalette,
+    nc: bool,
+) {
+    lines.push(Line::from(Span::styled(
+        "Sanitised teammate export preview (source content omitted by default):",
+        fg_style(p.highlight, nc),
+    )));
+    lines.push(Line::from(""));
+    for l in state.data.export_markdown.lines().take(24) {
+        lines.push(Line::from(safe(l)));
+    }
+}
+
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let p = &theme_definition(state.active_theme_id()).palette;
+    let nc = state.no_color;
+    let sid = state
+        .data
+        .session
+        .as_ref()
+        .map(|s| s.id.as_str())
+        .unwrap_or("none");
+    let cp = state
+        .data
+        .checkpoints
+        .get(state.scrub_cp_idx)
+        .map(|c| c.id.as_str())
+        .unwrap_or("-");
+    let budget = state
+        .data
+        .isolation
+        .as_ref()
+        .map(|r| format!("{}/{}", r.trials_used, r.trials_limit))
+        .unwrap_or_else(|| "-/24".to_string());
+    let text = format!(
+        " session:{sid} | cp:{cp} | budget:{budget} | t:theme a:ambient p:pause Ctrl+P:cmd ?:help q:quit"
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(text, fg_style(p.muted, nc))))
+            .style(base_style(p.muted, p.surface, nc)),
+        area,
+    );
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+fn draw_theme_picker(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let preview_id = state.active_theme_id();
+    let p = &theme_definition(preview_id).palette;
+    let nc = state.no_color;
+    let modal = if area.width >= 90 {
+        Rect {
+            x: area.x + area.width.saturating_sub(54),
+            y: area.y + 2,
+            width: 52.min(area.width),
+            height: area.height.saturating_sub(4).max(12),
+        }
+    } else {
+        centered_rect(90, 82, area)
+    };
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Theme & Appearance (live preview) ",
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(fg_style(p.primary, nc))
+        .style(base_style(p.text, p.surface, nc));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let mut lines = Vec::new();
+    if let Some(job) = &state.active_job {
+        lines.push(Line::from(Span::styled(
+            format!("Active job preserved: {}", safe(&job.status_line)),
+            fg_style(p.verified, nc),
+        )));
+    }
+    lines.push(Line::from(format!(
+        "Filter: {}_",
+        safe(&state.picker.query)
+    )));
+    lines.push(Line::from(""));
+
+    let filtered = state.picker.filtered_themes();
+    for (idx, tid) in filtered.iter().enumerate() {
+        let def = theme_definition(*tid);
+        let sel = idx == state.picker.cursor;
+        let is_saved = state.picker.saved_config.theme == tid.as_str();
+        let saved_mark = if is_saved { " [Saved]" } else { "" };
+        let prefix = if sel { "▸ " } else { "  " };
+        let style = if sel {
+            fg_style(def.palette.highlight, nc).add_modifier(Modifier::BOLD)
+        } else {
+            fg_style(p.text, nc)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{prefix}{:02} {}{}", idx + 1, def.name, saved_mark),
+            style,
+        )));
+        if sel {
+            lines.push(Line::from(Span::styled(
+                format!("     {}", def.tagline),
+                fg_style(p.muted, nc),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    let cfg = &state.picker.preview_config;
+    lines.push(Line::from(format!(
+        "Ctrl+M Motion:{}  Ctrl+G Glyphs:{}  Ctrl+H HC:{}  Ctrl+V Art:{}",
+        cfg.motion.as_str(),
+        cfg.glyphs.as_str(),
+        if cfg.high_contrast { "on" } else { "off" },
+        if cfg.art { "on" } else { "off" }
+    )));
+    lines.push(Line::from("Ctrl+R Replay splash  ·  Ctrl+O Show TOML"));
+    if state.picker.show_toml {
+        lines.push(Line::from(""));
+        for l in render_appearance_toml(cfg).lines() {
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                fg_style(p.muted, nc),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑/↓ or j/k preview · Enter save · Esc cancel",
+        fg_style(p.muted, nc),
+    )));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn draw_command_palette(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let p = &theme_definition(state.active_theme_id()).palette;
+    let nc = state.no_color;
+    let modal = centered_rect(64, 60, area);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(" Command Palette (Ctrl+P) ")
+        .borders(Borders::ALL)
+        .border_style(fg_style(p.primary, nc))
+        .style(base_style(p.text, p.surface, nc));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let q = state.palette.query.trim().to_ascii_lowercase();
+    let mut lines = vec![
+        Line::from(format!("> {}_", safe(&state.palette.query))),
+        Line::from(""),
+    ];
+    for (idx, (_, label)) in PALETTE_COMMANDS
+        .iter()
+        .filter(|(id, label)| {
+            q.is_empty() || id.contains(&q) || label.to_ascii_lowercase().contains(&q)
+        })
+        .enumerate()
+    {
+        let sel = idx == state.palette.cursor;
+        lines.push(Line::from(Span::styled(
+            format!("{}{}", if sel { "▸ " } else { "  " }, label),
+            if sel {
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD)
+            } else {
+                fg_style(p.text, nc)
+            },
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let p = &theme_definition(state.active_theme_id()).palette;
+    let nc = state.no_color;
+    let modal = centered_rect(64, 54, area);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(" Keybindings & Safety Notes ")
+        .borders(Borders::ALL)
+        .border_style(fg_style(p.primary, nc))
+        .style(base_style(p.text, p.surface, nc));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    let lines = vec![
+        Line::from("t         Theme & Appearance picker (live preview)"),
+        Line::from("a / p     Ambient art mode / Pause animation"),
+        Line::from("Ctrl+P    Command palette"),
+        Line::from("/         Recall search"),
+        Line::from("Tab       Cycle focused pane"),
+        Line::from("← / →     Read-only checkpoint scrub (Timeline)"),
+        Line::from("f / Enter Filter failures / Inspect diff"),
+        Line::from("Esc / q   Cancel active replay or exit"),
+        Line::from(""),
+        Line::from("Scrubbing never modifies files or runs commands."),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_diff_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let p = &theme_definition(state.active_theme_id()).palette;
+    let nc = state.no_color;
+    let modal = centered_rect(82, 74, area);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(" Checkpoint Diff (Read-Only · decorative art suppressed) ")
+        .borders(Borders::ALL)
+        .border_style(fg_style(p.primary, nc))
+        .style(base_style(p.text, p.surface, nc));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let mut lines = Vec::new();
+    if state.data.diffs.is_empty() {
+        lines.push(Line::from("No file delta between recorded checkpoints."));
+    } else {
+        for d in &state.data.diffs {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "[{}] {} (+{}/-{})",
+                    safe(&d.kind),
+                    safe(&d.path),
+                    d.lines_added,
+                    d.lines_removed
+                ),
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            )));
+            for l in d.before.lines().take(5) {
+                lines.push(Line::from(Span::styled(
+                    format!("- {}", safe(l)),
+                    fg_style(p.failure, nc),
+                )));
+            }
+            for l in d.after.lines().take(5) {
+                lines.push(Line::from(Span::styled(
+                    format!("+ {}", safe(l)),
+                    fg_style(p.verified, nc),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+    }
+    lines.push(Line::from("Press Esc or Enter to close."));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppDirs, AppearanceConfig};
+    use crate::ui::state::LoadedWorkspaceData;
+    use crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use tempfile::tempdir;
+
+    #[test]
+    fn renders_all_ten_themes_at_documented_sizes_without_panicking() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        for (w, h) in [
+            (136u16, 42u16),
+            (80u16, 24u16),
+            (56u16, 20u16),
+            (40u16, 15u16),
+        ] {
+            for id in ThemeId::ALL {
+                let cfg = AppearanceConfig {
+                    theme: id.as_str().to_string(),
+                    ..Default::default()
+                };
+                let state = AppState::new(
+                    dirs.clone(),
+                    cfg,
+                    None,
+                    None,
+                    false,
+                    AppView::Overview,
+                    false,
+                    LoadedWorkspaceData::default(),
+                );
+                let backend = TestBackend::new(w, h);
+                let mut term = Terminal::new(backend).unwrap();
+                term.draw(|f| draw_frame(f, &state, Instant::now()))
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn theme_picker_preserves_active_job_and_cancel_restores_theme() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        let mut state = AppState::new(
+            dirs,
+            AppearanceConfig::default(),
+            None,
+            None,
+            false,
+            AppView::Overview,
+            false,
+            LoadedWorkspaceData::default(),
+        );
+        // Simulate splash skipped with Enter -> must NOT fire menu navigation
+        state.splash_started_at = Some(Instant::now());
+        state.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(state.splash_started_at.is_none());
+        assert_eq!(state.view, AppView::Overview);
+
+        // Open theme picker, move down to Supernova, then Esc cancels back to Event Horizon
+        state.open_theme_picker();
+        state.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.active_theme_id(), ThemeId::Supernova);
+        state.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(state.active_theme_id(), ThemeId::EventHorizon);
+    }
+
+    #[test]
+    fn no_color_mode_and_picker_overlay_render_cleanly() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        let mut state = AppState::new(
+            dirs,
+            AppearanceConfig::default(),
+            None,
+            None,
+            true,
+            AppView::Overview,
+            false,
+            LoadedWorkspaceData::default(),
+        );
+        state.open_theme_picker();
+        let backend = TestBackend::new(136, 42);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw_frame(f, &state, Instant::now()))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let joined: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(joined.contains("Theme & Appearance"));
+    }
+}

@@ -25,10 +25,7 @@ impl BlobStore {
     /// Fails closed if restrictive permissions cannot be applied.
     pub fn open(root: PathBuf) -> AppResult<Self> {
         fs::create_dir_all(&root).map_err(|e| {
-            AppError::storage(format!(
-                "Cannot create blob store {}: {e}",
-                root.display()
-            ))
+            AppError::storage(format!("Cannot create blob store {}: {e}", root.display()))
         })?;
         enforce_private_dir_permissions(&root)?;
         Ok(Self { root })
@@ -110,9 +107,8 @@ impl BlobStore {
 
     pub fn get(&self, blob_id: &str) -> AppResult<Vec<u8>> {
         let path = self.blob_path(blob_id)?;
-        let bytes = fs::read(&path).map_err(|e| {
-            AppError::storage(format!("Missing or unreadable blob {blob_id}: {e}"))
-        })?;
+        let bytes = fs::read(&path)
+            .map_err(|e| AppError::storage(format!("Missing or unreadable blob {blob_id}: {e}")))?;
         let actual = blake3_hex(&bytes);
         if actual != blob_id.to_ascii_lowercase() {
             return Err(AppError::storage(format!(

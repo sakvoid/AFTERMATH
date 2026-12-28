@@ -13,6 +13,7 @@ use crate::store::{CheckpointRecord, EventRecord, RunRecord, RuntimeFacts, Sessi
 
 /// Start a new explicit-checkpoint session after consent verification.
 /// Refuses to start a second active session for the same Git root.
+#[allow(clippy::too_many_arguments)]
 pub fn start_session(
     repo_root: &Path,
     cfg: &ProjectConfig,
@@ -35,7 +36,8 @@ pub fn start_session(
 
     let preview = preview_scope(repo_root, cfg, extra_sentinels)?;
     let now = Utc::now();
-    let suffix = short_digest(format!("{root_id}:{}", now.timestamp_nanos_opt().unwrap_or(0)).as_bytes());
+    let suffix =
+        short_digest(format!("{root_id}:{}", now.timestamp_nanos_opt().unwrap_or(0)).as_bytes());
     let session_id = format!("s-{}-{}", now.format("%Y%m%d%H%M%S"), &suffix[..4]);
     let config_digest = cfg.canonical_digest()?;
 
@@ -149,7 +151,11 @@ pub fn record_checkpoint(
             seq: ev_seq,
             time: Utc::now().to_rfc3339(),
             kind: "policy_skip".to_string(),
-            summary: format!("Skipped {} ({})", sanitise_single_line(&omitted.path), omitted.reason),
+            summary: format!(
+                "Skipped {} ({})",
+                sanitise_single_line(&omitted.path),
+                omitted.reason
+            ),
             checkpoint_id: Some(checkpoint_id.clone()),
             run_id: None,
             verdict: Some("info".to_string()),
@@ -203,6 +209,7 @@ pub fn stop_session(store: &Store, session_id: &str) -> AppResult<SessionRecord>
 }
 
 /// Persist a check run outcome linked to an immutable checkpoint and emit an ordered timeline event.
+#[allow(clippy::too_many_arguments)]
 pub fn record_run(
     store: &Store,
     session_id: &str,

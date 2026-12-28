@@ -215,7 +215,13 @@ mod tests {
         to.insert("src/routes.rs".into(), "r2".into());
 
         let diffs = compute_checkpoint_diff(&from, &to);
-        let ranked = rank_candidates(&diffs, "itinerary", "CACHE_MISS", "CACHE_MISS in src/cache.rs", &[]);
+        let ranked = rank_candidates(
+            &diffs,
+            "itinerary",
+            "CACHE_MISS",
+            "CACHE_MISS in src/cache.rs",
+            &[],
+        );
         assert_eq!(ranked[0].path, "src/cache.rs");
         assert_eq!(ranked[0].basis, "error-path");
         assert_eq!(ranked[1].path, "src/routes.rs");

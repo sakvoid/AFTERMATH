@@ -593,9 +593,7 @@ impl ProjectConfig {
         }
         for (name, check) in &self.checks {
             if check.argv.is_empty() {
-                return Err(AppError::invalid(format!(
-                    "Check `{name}` has empty argv"
-                )));
+                return Err(AppError::invalid(format!("Check `{name}` has empty argv")));
             }
             if check.cwd != "." {
                 validate_relative_path(&check.cwd)?;
@@ -705,8 +703,9 @@ impl TrustStore {
     pub fn load(dirs: &AppDirs) -> AppResult<Self> {
         let path = dirs.trust_path();
         match fs::read_to_string(&path) {
-            Ok(raw) => toml::from_str(&raw)
-                .map_err(|e| AppError::storage(format!("Invalid trust store {}: {e}", path.display()))),
+            Ok(raw) => toml::from_str(&raw).map_err(|e| {
+                AppError::storage(format!("Invalid trust store {}: {e}", path.display()))
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(AppError::storage(format!(
                 "Could not read trust store {}: {e}",

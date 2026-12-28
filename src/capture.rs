@@ -112,7 +112,13 @@ pub fn list_ignored_files(repo_root: &Path) -> HashSet<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])
+        .args([
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ])
         .output();
     let mut set = HashSet::new();
     if let Ok(out) = output {
@@ -137,7 +143,11 @@ pub fn detect_git_renames(repo_root: &Path) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     if let Ok(out) = output {
         if out.status.success() {
-            let parts: Vec<&[u8]> = out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
+            let parts: Vec<&[u8]> = out
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .collect();
             let mut i = 0;
             while i < parts.len() {
                 let status = String::from_utf8_lossy(parts[i]);
@@ -259,7 +269,9 @@ pub fn preview_scope(
         } else {
             omitted_paths.push(OmittedPath {
                 path: normalised,
-                reason: eval.reason.unwrap_or_else(|| "Excluded by policy".to_string()),
+                reason: eval
+                    .reason
+                    .unwrap_or_else(|| "Excluded by policy".to_string()),
             });
         }
     }
@@ -384,9 +396,8 @@ pub fn capture_checkpoint(
 
         // Prevent symlink escape through parent directory components inside the repo.
         let repo_canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-        let file_canon = fs::canonicalize(&full).map_err(|e| {
-            AppError::storage(format!("Failed to canonicalize {normalised}: {e}"))
-        })?;
+        let file_canon = fs::canonicalize(&full)
+            .map_err(|e| AppError::storage(format!("Failed to canonicalize {normalised}: {e}")))?;
         if !file_canon.starts_with(&repo_canon) {
             incomplete = true;
             omitted_paths.push(OmittedPath {
@@ -410,7 +421,9 @@ pub fn capture_checkpoint(
         });
 
         if !eval.allowed {
-            let reason = eval.reason.unwrap_or_else(|| "Excluded by policy".to_string());
+            let reason = eval
+                .reason
+                .unwrap_or_else(|| "Excluded by policy".to_string());
             if reason.contains("budget") {
                 incomplete = true;
                 omitted_paths.push(OmittedPath {

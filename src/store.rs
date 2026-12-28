@@ -543,7 +543,11 @@ impl Store {
         Ok(count as usize + 1)
     }
 
-    pub fn insert_checkpoint(&self, cp: &CheckpointRecord, entries: &[EntryRecord]) -> AppResult<()> {
+    pub fn insert_checkpoint(
+        &self,
+        cp: &CheckpointRecord,
+        entries: &[EntryRecord],
+    ) -> AppResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO checkpoints (id, session_id, seq, label, time, manifest_digest, completeness, omitted_json, runtime_json, bytes_used)
@@ -744,7 +748,11 @@ impl Store {
         Ok(out)
     }
 
-    pub fn replace_trials(&self, incident_id: &str, trials: &[PersistedTrialRecord]) -> AppResult<()> {
+    pub fn replace_trials(
+        &self,
+        incident_id: &str,
+        trials: &[PersistedTrialRecord],
+    ) -> AppResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "DELETE FROM trials WHERE incident_id = ?1",
@@ -950,7 +958,9 @@ impl Store {
             .ok_or_else(|| AppError::invalid(format!("Session `{session_id}` not found")))?;
 
         let count_i = |sql: &str| -> AppResult<usize> {
-            let c: i64 = self.conn.query_row(sql, params![session_id], |r| r.get(0))?;
+            let c: i64 = self
+                .conn
+                .query_row(sql, params![session_id], |r| r.get(0))?;
             Ok(c as usize)
         };
 
@@ -983,7 +993,9 @@ impl Store {
             recall_entries,
             exclusive_blobs: exclusive,
             shared_blobs: shared,
-            disclaimer: "Exported report files and OS/system backups are outside AFTERMATH's control.".to_string(),
+            disclaimer:
+                "Exported report files and OS/system backups are outside AFTERMATH's control."
+                    .to_string(),
         })
     }
 

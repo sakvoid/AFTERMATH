@@ -205,7 +205,11 @@ mod tests {
         drifted_live.insert("src/cache.rs".into(), Some(blake3_hex(b"v3-local")));
         let conflict = build_recovery_preview(&base, &target, &drifted_live);
         assert_eq!(conflict[0].status, "conflict");
-        assert!(conflict[0].conflict_reason.as_ref().unwrap().contains("Three-way conflict"));
+        assert!(conflict[0]
+            .conflict_reason
+            .as_ref()
+            .unwrap()
+            .contains("Three-way conflict"));
 
         let mut missing_live = BTreeMap::new();
         missing_live.insert("src/cache.rs".into(), None);

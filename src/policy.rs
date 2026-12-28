@@ -24,6 +24,7 @@ const SENSITIVE_PATH_PATTERNS: &[&str] = &[
     r"(?i)(^|/)\.netrc$",
     r"(?i)\.(pem|key|p12|pfx|crt|cer|der|jks|keystore)$",
     r"(?i)(^|/)(id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|secrets?\.(toml|yaml|yml|json))$",
+    r"(?i)(^|/)secrets?(/|$)",
     r"(?i)(^|/)(target|node_modules|dist|build|__pycache__|\.venv|venv)/",
     r"(?i)\.(sqlite|sqlite3|db|db-wal|db-shm)$",
 ];
@@ -197,11 +198,7 @@ pub fn validate_relative_path(path: &str) -> AppResult<String> {
                 sanitise_single_line(&normalised)
             )));
         }
-        let stem = seg
-            .split('.')
-            .next()
-            .unwrap_or(seg)
-            .to_ascii_uppercase();
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
         if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
             return Err(AppError::invalid(format!(
                 "Reserved device name refused: {}",
