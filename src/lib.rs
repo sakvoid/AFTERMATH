@@ -16,4 +16,5 @@ pub mod review;
 pub mod scenes;
 pub mod session;
 pub mod store;
+pub mod term_fmt;
 pub mod ui;

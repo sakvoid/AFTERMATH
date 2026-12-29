@@ -33,6 +33,10 @@ use crate::review::build_session_review;
 use crate::scenes::{theme_definition, ThemeId};
 use crate::session::{record_checkpoint, record_run, start_session, stop_session};
 use crate::store::{IncidentRecord, PersistedTrialRecord, RecallRecord, Store};
+use crate::term_fmt::{
+    compact_clock, friendly_basis, human_evidence, human_outcome, human_phase, short_id,
+    strip_session_prefix, TermStyle,
+};
 use crate::ui::run_tui;
 use crate::ui::state::{AppState, AppView, LoadedWorkspaceData};
 
@@ -425,15 +429,30 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                 });
                 println!("{}", to_clean_json(&payload)?);
             } else {
+                let ts = TermStyle::stdout();
+                println!("{}", ts.header("Session started", &session.id));
+                println!("{}", ts.rule(56));
+                println!("{}", ts.kv("Status", &ts.badge_fail("RECORDING")));
+                println!("{}", ts.kv("Project", &session.project_alias));
                 println!(
-                    "Started session {} (RECORDING) · initial checkpoint {} ({})",
-                    session.id, cp.id, cp.completeness
+                    "{}",
+                    ts.kv(
+                        "Snapshot",
+                        &format!("{} ({})", short_id(&cp.id, &session.id), cp.completeness)
+                    )
                 );
                 if let ReplayCapability::Unavailable { reason } = cap {
                     println!(
-                        "Note: Container replay unavailable ({reason}). Review-only mode active."
+                        "{}",
+                        ts.kv("Docker", &ts.yellow(&format!("offline ({reason})")))
                     );
+                } else {
+                    println!("{}", ts.kv("Docker", &ts.green("ready (restricted)")));
                 }
+                println!(
+                    "{}",
+                    ts.next_step("aftermath run --check <name>", "capture your failing check")
+                );
             }
             Ok(AppExitCode::Success)
         }
@@ -484,7 +503,20 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     }))?
                 );
             } else {
-                println!("Captured checkpoint {} ({})", cp.id, cp.completeness);
+                let ts = TermStyle::stdout();
+                println!(
+                    "{} {}  {}",
+                    ts.badge_info("SNAP"),
+                    ts.bold(short_id(&cp.id, &session.id)),
+                    ts.dim(&format!("{} · {}", cp.label, cp.completeness))
+                );
+                println!(
+                    "{}",
+                    ts.next_step(
+                        "aftermath run --check <name>",
+                        "record check on this snapshot"
+                    )
+                );
             }
             Ok(AppExitCode::Success)
         }
@@ -573,15 +605,41 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     }))?
                 );
             } else {
+                let ts = TermStyle::stdout();
+                let badge = match verdict {
+                    "pass" => ts.badge_ok("PASS"),
+                    "timeout" => ts.badge_warn("TIMEOUT"),
+                    "error" => ts.badge_fail("ERROR"),
+                    _ => ts.badge_fail("FAIL"),
+                };
                 println!(
-                    "Run {} · {} · {} (exit {}) · {}ms · {}",
-                    run.id,
-                    run.check_name,
-                    verdict.to_ascii_uppercase(),
-                    run.exit_code,
-                    run.duration_ms,
-                    run.summary
+                    "{badge} {}  {}",
+                    ts.bold(&run.check_name),
+                    ts.dim(&format!(
+                        "exit {} · {}ms · {}",
+                        run.exit_code,
+                        run.duration_ms,
+                        short_id(&run.id, &session.id)
+                    ))
                 );
+                println!("  {}", sanitise_single_line(&run.summary));
+                if verdict == "pass" {
+                    println!(
+                        "{}",
+                        ts.next_step(
+                            "aftermath stop",
+                            "close capture, then investigate & isolate"
+                        )
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        ts.next_step(
+                            "aftermath checkpoint --label \"fix\"",
+                            "save your fix, then re-run this check"
+                        )
+                    );
+                }
             }
 
             Ok(match verdict {
@@ -608,9 +666,19 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     }))?
                 );
             } else {
+                let ts = TermStyle::stdout();
                 println!(
-                    "Stopped session {} cleanly. Capture terminated.",
-                    stopped.id
+                    "{} {}  {}",
+                    ts.badge_ok("STOPPED"),
+                    ts.bold(&stopped.id),
+                    ts.dim("capture terminated cleanly")
+                );
+                println!(
+                    "{}",
+                    ts.next_step(
+                        "aftermath isolate latest --budget 24",
+                        "find the minimal culprit file in Docker"
+                    )
                 );
             }
             Ok(AppExitCode::Success)
@@ -631,19 +699,42 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     }))?
                 );
             } else {
+                let ts = TermStyle::stdout();
+                let state_badge = if session.state == "RECORDING" {
+                    ts.badge_fail("RECORDING")
+                } else {
+                    ts.badge_ok("STOPPED")
+                };
                 println!(
-                    "Timeline for session {} ({} · {})",
-                    session.id, session.label, session.state
+                    "{}  {state_badge}",
+                    ts.header(
+                        &format!("Timeline · {}", session.project_alias),
+                        &session.id
+                    )
                 );
+                println!("{}", ts.rule(68));
                 for ev in events {
-                    println!(
-                        "  #{:02}  {}  {:<14}  {}",
-                        ev.seq,
-                        &ev.time[..ev.time.len().min(19)],
-                        ev.kind,
-                        sanitise_single_line(&ev.summary)
-                    );
+                    let tag = match (ev.kind.as_str(), ev.verdict.as_deref()) {
+                        ("check_run", Some("pass")) => ts.badge_ok("PASS "),
+                        ("check_run", Some("fail")) => ts.badge_fail("FAIL "),
+                        ("check_run", Some("timeout")) => ts.badge_warn("TIME "),
+                        ("checkpoint", _) => ts.badge_info("SNAP "),
+                        ("policy_skip", _) => ts.badge_warn("SKIP "),
+                        ("session_start", _) => ts.badge_muted("START"),
+                        ("session_stop", _) => ts.badge_muted("STOP "),
+                        _ => ts.badge_muted("EVENT"),
+                    };
+                    let clean =
+                        strip_session_prefix(&sanitise_single_line(&ev.summary), &session.id);
+                    println!("  {}  {tag}  {clean}", ts.dim(&compact_clock(&ev.time)));
                 }
+                println!(
+                    "{}",
+                    ts.next_step(
+                        "aftermath investigate",
+                        "pair failure with fix & rank files"
+                    )
+                );
             }
             Ok(AppExitCode::Success)
         }
@@ -695,25 +786,68 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     }))?
                 );
             } else {
+                let ts = TermStyle::stdout();
                 println!(
-                    "Incident check: {} | Failure exit {} · {}",
-                    pair.check_name, pair.failure_signature.exit, pair.failure_signature.marker
+                    "{}  {}",
+                    ts.badge_fail("FAIL"),
+                    ts.bold(&format!(
+                        "{} · exit {} · {}",
+                        pair.check_name, pair.failure_signature.exit, pair.failure_signature.marker
+                    ))
+                );
+                println!("{}", ts.rule(64));
+                let pass_label = pair
+                    .pass_run
+                    .as_ref()
+                    .map(|r| {
+                        format!(
+                            "{} ({})",
+                            short_id(&r.id, &session.id),
+                            short_id(&r.checkpoint_id, &session.id)
+                        )
+                    })
+                    .unwrap_or_else(|| "OPEN (no passing run yet)".to_string());
+                println!(
+                    "{}",
+                    ts.kv(
+                        "Pair",
+                        &format!(
+                            "{} ({}) -> {pass_label}",
+                            short_id(&pair.fail_run.id, &session.id),
+                            short_id(&pair.fail_run.checkpoint_id, &session.id)
+                        )
+                    )
                 );
                 println!(
-                    "Pair: {} ({}) -> {}",
-                    pair.fail_run.id,
-                    pair.fail_run.checkpoint_id,
-                    pair.pass_run
-                        .as_ref()
-                        .map(|r| format!("{} ({})", r.id, r.checkpoint_id))
-                        .unwrap_or_else(|| "OPEN".to_string())
+                    "\n  {}",
+                    ts.bold("Ranked candidates (explanations, not proof):")
                 );
-                for c in ranked {
-                    println!("  [{}] {} — {}", c.basis, c.path, c.reason);
+                for (i, c) in ranked.iter().enumerate() {
+                    let b = friendly_basis(&c.basis);
+                    let tag = if c.basis == "error-path" {
+                        ts.badge_ok(b)
+                    } else {
+                        ts.badge_info(b)
+                    };
+                    println!(
+                        "    {}. {tag}  {}  {}/{}",
+                        i + 1,
+                        ts.bold(&c.path),
+                        ts.green(&format!("+{}", c.lines_added)),
+                        ts.red(&format!("-{}", c.lines_removed))
+                    );
+                    println!("       {}", ts.dim(&c.reason));
                 }
                 for m in pair.missing_evidence {
-                    println!("  Missing: {m}");
+                    println!("  {} {}", ts.yellow("· Missing:"), ts.dim(&m));
                 }
+                println!(
+                    "{}",
+                    ts.next_step(
+                        "aftermath isolate latest --budget 24",
+                        "test subsets inside restricted Docker"
+                    )
+                );
             }
             Ok(AppExitCode::Success)
         }
@@ -839,21 +973,99 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
             if cli.json {
                 println!("{}", to_clean_json(&report)?);
             } else {
+                let ts = TermStyle::stdout();
+                let badge = if result.evidence == EvidenceLabel::VerifiedForCheck {
+                    ts.badge_ok("VERIFIED FOR CHECK")
+                } else {
+                    ts.badge_warn(&result.evidence.display_label().to_ascii_uppercase())
+                };
+                println!("{badge}  {}", ts.bold(&result.incident_id));
+                println!("{}", ts.rule(64));
                 println!(
-                    "Incident {} · {} · {} trials ({}/{})",
-                    result.incident_id,
-                    result.evidence.display_label(),
-                    result.trials_used,
-                    result.trials_used,
-                    result.trials_limit
+                    "{}",
+                    ts.kv("Summary", human_evidence(result.evidence.as_str()))
                 );
-                println!("{}", result.reason);
                 println!(
-                    "Controls: fail={} pass={} subset={} empty={}",
-                    result.controls.failing,
-                    result.controls.passing,
-                    result.controls.subset,
-                    result.controls.empty
+                    "{}",
+                    ts.kv(
+                        "Culprit file",
+                        &if result.candidate_files.is_empty() {
+                            "(none isolated)".to_string()
+                        } else {
+                            ts.bold(&result.candidate_files.join(", "))
+                        }
+                    )
+                );
+                if !result.discarded_files.is_empty() {
+                    println!(
+                        "{}",
+                        ts.kv("Discarded", &ts.dim(&result.discarded_files.join(", ")))
+                    );
+                }
+                println!(
+                    "{}",
+                    ts.kv(
+                        "Trials",
+                        &format!(
+                            "{}  {}/{}",
+                            ts.bar(result.trials_used, result.trials_limit, 18),
+                            result.trials_used,
+                            result.trials_limit
+                        )
+                    )
+                );
+                println!("\n  {}", ts.bold("4 clean-container control checks:"));
+                for (lbl, val, good) in [
+                    (
+                        "Original bug still fails",
+                        result.controls.failing.as_str(),
+                        "matched",
+                    ),
+                    (
+                        "Full fix still passes",
+                        result.controls.passing.as_str(),
+                        "passed",
+                    ),
+                    (
+                        "Subset alone passes",
+                        result.controls.subset.as_str(),
+                        "passed",
+                    ),
+                    (
+                        "Without fix fails again",
+                        result.controls.empty.as_str(),
+                        "matched",
+                    ),
+                ] {
+                    let sym = if val.contains(good) {
+                        ts.green("✓")
+                    } else {
+                        ts.yellow("·")
+                    };
+                    println!("    {sym} {lbl:<26} {val}");
+                }
+                if !result.trials.is_empty() {
+                    println!("\n  {}", ts.bold("Trials:"));
+                    for t in &result.trials {
+                        let o = human_outcome(t.outcome.as_str());
+                        let tag = match t.outcome {
+                            TrialOutcome::Passed => ts.green(o),
+                            TrialOutcome::MatchedFailure => ts.red(o),
+                            _ => ts.yellow(o),
+                        };
+                        let cached = if t.cached { " (cached)" } else { "" };
+                        println!(
+                            "    #{:02}  {:<12}  {:<9}  {}{cached}",
+                            t.id,
+                            human_phase(t.phase.as_str()),
+                            tag,
+                            ts.dim(&format!("{}ms", t.duration_ms))
+                        );
+                    }
+                }
+                println!(
+                    "{}",
+                    ts.next_step("aftermath export --format markdown", "share clean report")
                 );
             }
 
@@ -882,14 +1094,101 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     });
                 println!("{}", to_clean_json(&report)?);
             } else {
-                println!(
-                    "Incident {}: {}",
-                    inc.id,
-                    EvidenceLabel::parse_lossy(&inc.evidence).display_label()
-                );
-                if let Some(raw) = inc.report_json {
-                    println!("{raw}");
+                let ts = TermStyle::stdout();
+                let ev = EvidenceLabel::parse_lossy(&inc.evidence);
+                let badge = if ev == EvidenceLabel::VerifiedForCheck {
+                    ts.badge_ok("VERIFIED FOR CHECK")
+                } else {
+                    ts.badge_warn(&ev.display_label().to_ascii_uppercase())
+                };
+                println!("{badge}  {}", ts.bold(&inc.id));
+                println!("{}", ts.rule(64));
+                if let Some(rep) = inc
+                    .report_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<crate::export::IncidentReportV1>(s).ok())
+                {
+                    println!("{}", ts.kv("Summary", human_evidence(&rep.evidence)));
+                    println!(
+                        "{}",
+                        ts.kv(
+                            "Check",
+                            &format!(
+                                "{} (exit {} · {})",
+                                rep.check, rep.failure.exit, rep.failure.marker
+                            )
+                        )
+                    );
+                    println!(
+                        "{}",
+                        ts.kv(
+                            "Culprit file",
+                            &if rep.candidate_files.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                ts.bold(&rep.candidate_files.join(", "))
+                            }
+                        )
+                    );
+                    println!(
+                        "{}",
+                        ts.kv(
+                            "Trials",
+                            &format!(
+                                "{}  {}/{}",
+                                ts.bar(rep.trials.used, rep.trials.limit, 18),
+                                rep.trials.used,
+                                rep.trials.limit
+                            )
+                        )
+                    );
+                    println!("\n  {}", ts.bold("4 clean-container control checks:"));
+                    for (lbl, val, good) in [
+                        (
+                            "Original bug still fails",
+                            rep.controls.failing.as_str(),
+                            "matched",
+                        ),
+                        (
+                            "Full fix still passes",
+                            rep.controls.passing.as_str(),
+                            "passed",
+                        ),
+                        (
+                            "Subset alone passes",
+                            rep.controls.subset.as_str(),
+                            "passed",
+                        ),
+                        (
+                            "Without fix fails again",
+                            rep.controls.empty.as_str(),
+                            "matched",
+                        ),
+                    ] {
+                        let sym = if val.contains(good) {
+                            ts.green("✓")
+                        } else {
+                            ts.yellow("·")
+                        };
+                        println!("    {sym} {lbl:<26} {val}");
+                    }
+                    if !rep.limits.is_empty() {
+                        println!("\n  {}", ts.bold("Known limits:"));
+                        for lim in &rep.limits {
+                            println!("    · {}", ts.dim(lim));
+                        }
+                    }
+                } else {
+                    println!("{}", ts.kv("Evidence", ev.display_label()));
+                    println!("{}", ts.kv("Trials", &trials.len().to_string()));
                 }
+                println!(
+                    "{}",
+                    ts.next_step(
+                        "aftermath export --format markdown",
+                        "generate a sanitised teammate report (use --json for raw schema)"
+                    )
+                );
             }
             Ok(if inc.evidence == "verified_for_check" {
                 AppExitCode::Success
@@ -929,15 +1228,32 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
             if cli.json {
                 println!("{}", to_clean_json(&review)?);
             } else {
-                println!("Review for session {}", review.session_id);
-                println!("{}", review.authorship_note);
+                let ts = TermStyle::stdout();
+                println!("{}", ts.header("Session review", &review.session_id));
+                println!("{}", ts.rule(64));
+                println!("  {}", ts.dim(&review.authorship_note));
+                println!("\n  {}", ts.bold("Check comparisons:"));
                 for c in review.check_comparisons {
-                    println!("  Check {}: {} ({})", c.check_name, c.status, c.note);
+                    let lbl = c.status.replace('_', " ").to_ascii_uppercase();
+                    let tag = match c.status.as_str() {
+                        "recovered" | "unchanged_pass" => ts.badge_ok(&lbl),
+                        "newly_failing" | "unchanged_fail" => ts.badge_fail(&lbl),
+                        _ => ts.badge_info(&lbl),
+                    };
+                    println!("    {tag}  {}  {}", ts.bold(&c.check_name), ts.dim(&c.note));
                 }
+                println!("\n  {}", ts.bold("Observed file deltas:"));
                 for f in review.changed_files {
+                    let tag = match f.kind.as_str() {
+                        "added" => ts.badge_ok("ADDED"),
+                        "removed" => ts.badge_fail("REMOVED"),
+                        _ => ts.badge_info("MODIFIED"),
+                    };
                     println!(
-                        "  [{}] {} (+{}/-{})",
-                        f.kind, f.path, f.lines_added, f.lines_removed
+                        "    {tag}  {}  {}/{}",
+                        f.path,
+                        ts.green(&format!("+{}", f.lines_added)),
+                        ts.red(&format!("-{}", f.lines_removed))
                     );
                 }
             }
@@ -968,18 +1284,36 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     }))?
                 );
             } else if results.is_empty() {
-                println!("No matching prior incidents in local recall index.");
+                let ts = TermStyle::stdout();
+                println!(
+                    "{}",
+                    ts.dim("No matching prior incidents in local recall index.")
+                );
             } else {
+                let ts = TermStyle::stdout();
+                println!(
+                    "{}",
+                    ts.header(
+                        &format!("Recall matches ({})", results.len()),
+                        "read-only index"
+                    )
+                );
+                println!("{}", ts.rule(64));
                 for r in results {
+                    let tag = if r.evidence == "verified_for_check" {
+                        ts.badge_ok("VERIFIED")
+                    } else {
+                        ts.badge_info(&r.evidence.to_ascii_uppercase())
+                    };
                     println!(
-                        "{} · {} · {} · {} · {}",
-                        r.date,
-                        r.project_alias,
-                        r.error_marker,
-                        r.evidence,
-                        r.candidate_files.join(", ")
+                        "  {tag}  {}  {}",
+                        ts.bold(&r.error_marker),
+                        ts.dim(&format!("{} · {}", r.project_alias, r.date))
                     );
-                    println!("  {}", sanitise_single_line(&r.context_summary));
+                    if !r.candidate_files.is_empty() {
+                        println!("    Files: {}", r.candidate_files.join(", "));
+                    }
+                    println!("    {}", ts.dim(&sanitise_single_line(&r.context_summary)));
                 }
             }
             Ok(AppExitCode::Success)
@@ -1027,14 +1361,42 @@ pub fn execute_cli(mut cli: Cli) -> AppResult<AppExitCode> {
                     }))?
                 );
             } else {
-                println!("Recovery preview (no destructive direct apply in v0.1):");
+                let ts = TermStyle::stdout();
+                println!(
+                    "{}  {}",
+                    ts.badge_ok("SAFE PREVIEW"),
+                    ts.dim("direct overwrite disabled in v0.1")
+                );
+                println!("{}", ts.rule(64));
                 for item in items {
-                    println!("  [{}] {}", item.status, item.path);
+                    let tag = if item.status == "clean" {
+                        ts.badge_ok("CLEAN")
+                    } else {
+                        ts.badge_fail("CONFLICT")
+                    };
+                    println!("  {tag}  {}", ts.bold(&item.path));
                     if let Some(reason) = item.conflict_reason {
-                        println!("    {reason}");
+                        println!("    {}", ts.red(&reason));
                     }
-                    println!("{}", item.patch_text);
+                    for l in item.patch_text.lines() {
+                        if l.starts_with('+') && !l.starts_with("+++") {
+                            println!("    {}", ts.green(l));
+                        } else if l.starts_with('-') && !l.starts_with("---") {
+                            println!("    {}", ts.red(l));
+                        } else if l.starts_with("@@") {
+                            println!("    {}", ts.cyan(l));
+                        } else {
+                            println!("    {}", ts.dim(l));
+                        }
+                    }
                 }
+                println!(
+                    "{}",
+                    ts.next_step(
+                        "aftermath recover --export-patch undo.patch",
+                        "save reviewed inverse patch to a new file"
+                    )
+                );
             }
             Ok(AppExitCode::Success)
         }
@@ -1218,19 +1580,26 @@ fn handle_theme(
                     }))?
                 );
             } else {
-                for id in ThemeId::ALL {
+                let ts = TermStyle::stdout();
+                println!(
+                    "{}",
+                    ts.header("Built-in themes", "10 distinct Braille/ASCII scenes")
+                );
+                println!("{}", ts.rule(68));
+                for (i, id) in ThemeId::ALL.into_iter().enumerate() {
                     let def = theme_definition(id);
                     let mark = if loaded.config.theme == id.as_str() {
-                        " [Saved]"
+                        ts.badge_ok("SAVED")
                     } else {
-                        ""
+                        String::new()
                     };
+                    let key = if i == 9 { 0 } else { i + 1 };
                     println!(
-                        "{:<15}  {}{} — {}",
+                        "  {} {:<14}  {}  {} {mark}",
+                        ts.cyan(&format!("[{key}]")),
                         id.as_str(),
-                        def.name,
-                        mark,
-                        def.tagline
+                        ts.bold(&format!("{:<14}", def.name)),
+                        ts.dim(def.tagline)
                     );
                 }
             }

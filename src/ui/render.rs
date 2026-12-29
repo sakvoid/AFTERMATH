@@ -12,6 +12,7 @@ use crate::policy::sanitise_single_line;
 use crate::replay::ReplayCapability;
 use crate::scenes::braille::Rgb;
 use crate::scenes::{render_scene, theme_definition, ScenePalette, ThemeId};
+use crate::term_fmt::{compact_clock, friendly_basis, human_phase, short_id, strip_session_prefix};
 use crate::ui::state::{AppState, AppView, DemoAction, PALETTE_COMMANDS};
 
 fn to_color(rgb: Rgb, no_color: bool) -> Color {
@@ -134,6 +135,76 @@ fn friendly_evidence(ev: &str) -> &'static str {
         "candidate" => "Possible cause — not yet proved by replay",
         "observed" => "Recorded only — no cause claimed yet",
         _ => "Not enough proof yet (inconclusive)",
+    }
+}
+
+fn pill_span(label: &str, fg: Rgb, bg_accent: Rgb, nc: bool) -> Span<'static> {
+    if nc {
+        Span::styled(
+            format!("[{label}]"),
+            Style::default().add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!(" {label} "),
+            Style::default()
+                .fg(to_color(fg, false))
+                .bg(to_color(bg_accent, false))
+                .add_modifier(Modifier::BOLD),
+        )
+    }
+}
+
+fn kv_line(label: &str, value: String, p: &ScenePalette, nc: bool) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("  {label:<14}"), fg_style(p.muted, nc)),
+        Span::styled(value, fg_style(p.text, nc)),
+    ])
+}
+
+fn section_header(title: &str, width: usize, p: &ScenePalette, nc: bool) -> Vec<Line<'static>> {
+    vec![
+        Line::from(Span::styled(
+            title.to_string(),
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "─".repeat(width.saturating_sub(1).max(4)),
+            fg_style(p.border, nc),
+        )),
+    ]
+}
+
+fn card_row(accent: Rgb, spans: Vec<Span<'static>>, p: &ScenePalette, nc: bool) -> Line<'static> {
+    let bg = if nc {
+        Color::Reset
+    } else {
+        to_color(p.surface_elevated, false)
+    };
+    let mut out = Vec::with_capacity(spans.len() + 1);
+    out.push(Span::styled(
+        "▌ ",
+        fg_style(accent, nc).bg(bg).add_modifier(Modifier::BOLD),
+    ));
+    for mut s in spans {
+        if !nc && s.style.bg.is_none() {
+            s.style = s.style.bg(bg);
+        }
+        out.push(s);
+    }
+    Line::from(out)
+}
+
+fn outcome_badge(outcome: &str, p: &ScenePalette, nc: bool) -> (&'static str, Rgb) {
+    let _ = nc;
+    match outcome {
+        "passed" => ("PASS", p.verified),
+        "matched_failure" => ("BUG HIT", p.failure),
+        "different_failure" => ("OTHER ERR", p.primary),
+        "timeout" => ("TIMEOUT", p.failure),
+        "harness_error" => ("ERROR", p.failure),
+        "skipped_budget" => ("SKIPPED", p.muted),
+        _ => ("UNKNOWN", p.muted),
     }
 }
 
@@ -915,17 +986,20 @@ fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     let est_inner_w = area.width.saturating_sub(if pad.left == 1 { 4 } else { 6 }) as usize;
+    let mut timeline_sel_line: Option<usize> = None;
     match state.view {
         AppView::Overview => {}
-        AppView::Start => build_start_lines(&mut lines, state, p, nc),
-        AppView::Timeline => build_timeline_lines(&mut lines, state, p, nc, est_inner_w),
-        AppView::Investigate => build_investigate_lines(&mut lines, state, p, nc),
+        AppView::Start => build_start_lines(&mut lines, state, p, nc, est_inner_w),
+        AppView::Timeline => {
+            timeline_sel_line = build_timeline_lines(&mut lines, state, p, nc, est_inner_w);
+        }
+        AppView::Investigate => build_investigate_lines(&mut lines, state, p, nc, est_inner_w),
         AppView::Isolate => build_isolate_lines(&mut lines, state, p, nc, est_inner_w),
         AppView::Verify => build_verify_lines(&mut lines, state, p, nc, est_inner_w),
-        AppView::Recall => build_recall_lines(&mut lines, state, p, nc),
-        AppView::Review => build_review_lines(&mut lines, state, p, nc),
-        AppView::Recovery => build_recovery_lines(&mut lines, state, p, nc),
-        AppView::Export => build_export_lines(&mut lines, state, p, nc),
+        AppView::Recall => build_recall_lines(&mut lines, state, p, nc, est_inner_w),
+        AppView::Review => build_review_lines(&mut lines, state, p, nc, est_inner_w),
+        AppView::Recovery => build_recovery_lines(&mut lines, state, p, nc, est_inner_w),
+        AppView::Export => build_export_lines(&mut lines, state, p, nc, est_inner_w),
     }
 
     let inner_h = area.height.saturating_sub(2 + pad.top + pad.bottom).max(1) as usize;
@@ -936,14 +1010,11 @@ fn draw_content_panel(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let max_scroll = total_visual_lines.saturating_sub(inner_h);
     state.last_max_scroll.set(max_scroll);
 
-    let scroll = if state.view == AppView::Timeline {
-        let event_row_approx = 4 + state.selected_event_idx;
-        if event_row_approx < state.scroll_offset {
-            event_row_approx.min(max_scroll)
-        } else if event_row_approx >= state.scroll_offset + inner_h {
-            (event_row_approx + 1)
-                .saturating_sub(inner_h)
-                .min(max_scroll)
+    let scroll = if let Some(sel_row) = timeline_sel_line {
+        if sel_row < state.scroll_offset {
+            sel_row.min(max_scroll)
+        } else if sel_row >= state.scroll_offset + inner_h {
+            (sel_row + 1).saturating_sub(inner_h).min(max_scroll)
         } else {
             state.scroll_offset.min(max_scroll)
         }
@@ -1311,67 +1382,143 @@ fn draw_overview_dashboard(
     frame.render_widget(Paragraph::new(strip), sections[3]);
 }
 
-fn build_start_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
-    p: &ScenePalette,
-    nc: bool,
-) {
-    lines.push(Line::from(vec![
-        Span::styled("Project alias   ", fg_style(p.muted, nc)),
-        Span::styled(
-            safe(&state.data.project_alias),
-            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Capture mode    ", fg_style(p.muted, nc)),
-        Span::styled(
-            "Explicit checkpoints only (no shell hooks)",
-            fg_style(p.text, nc),
-        ),
-    ]));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        format!(
-            "Included tracked files ({}):",
-            state.data.scope_included.len()
-        ),
-        fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-    )));
-    for path in &state.data.scope_included {
-        lines.push(Line::from(Span::styled(
-            format!("  + {}", safe(path)),
-            fg_style(p.text, nc),
-        )));
-    }
-    if !state.data.scope_omitted.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("Excluded by policy ({}):", state.data.scope_omitted.len()),
-            fg_style(p.failure, nc).add_modifier(Modifier::BOLD),
-        )));
-        for (path, reason) in &state.data.scope_omitted {
-            lines.push(Line::from(Span::styled(
-                format!("  - {} ({})", safe(path), safe(reason)),
-                fg_style(p.muted, nc),
-            )));
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Approve scope via `aftermath start --label \"...\"` (trust stored outside repo).",
-        fg_style(p.muted, nc),
-    )));
-}
-
-fn build_timeline_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
+fn build_start_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
     p: &ScenePalette,
     nc: bool,
     width: usize,
 ) {
+    lines.push(Line::from(Span::styled(
+        "Preview which tracked files AFTERMATH saves before recording starts.",
+        fg_style(p.muted, nc),
+    )));
+    lines.push(Line::from(""));
+
+    let session_badge = match state.data.session.as_ref().map(|s| s.state.as_str()) {
+        Some("RECORDING") => pill_span("RECORDING", p.bg, p.failure, nc),
+        Some("STOPPED") => pill_span("STOPPED", p.bg, p.verified, nc),
+        _ => pill_span("READY", p.bg, p.primary, nc),
+    };
+    lines.push(card_row(
+        p.primary,
+        vec![
+            session_badge,
+            Span::styled("  ", Style::default()),
+            Span::styled(
+                safe(&state.data.project_alias),
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            ),
+        ],
+        p,
+        nc,
+    ));
+    lines.push(card_row(
+        p.primary,
+        vec![
+            Span::styled("Included: ", fg_style(p.muted, nc)),
+            Span::styled(
+                format!("{} file(s)", state.data.scope_included.len()),
+                fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   Excluded: ", fg_style(p.muted, nc)),
+            Span::styled(
+                format!("{} file(s)", state.data.scope_omitted.len()),
+                fg_style(
+                    if state.data.scope_omitted.is_empty() {
+                        p.muted
+                    } else {
+                        p.failure
+                    },
+                    nc,
+                ),
+            ),
+        ],
+        p,
+        nc,
+    ));
+    lines.push(Line::from(""));
+
+    lines.extend(section_header("Capture policy", width, p, nc));
+    lines.push(kv_line(
+        "Mode",
+        "Explicit checkpoints only (no shell hooks)".into(),
+        p,
+        nc,
+    ));
+    lines.push(kv_line(
+        "Trust store",
+        "Saved outside repository (app-private data dir)".into(),
+        p,
+        nc,
+    ));
+    lines.push(Line::from(""));
+
+    lines.extend(section_header(
+        &format!(
+            "Included tracked files ({})",
+            state.data.scope_included.len()
+        ),
+        width,
+        p,
+        nc,
+    ));
+    if state.data.scope_included.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (No project scope loaded — press [d] on Overview for the 1-min demo.)",
+            fg_style(p.muted, nc),
+        )));
+    } else {
+        for path in &state.data.scope_included {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "  + ",
+                    fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(safe(path), fg_style(p.text, nc)),
+            ]));
+        }
+    }
+    if !state.data.scope_omitted.is_empty() {
+        lines.push(Line::from(""));
+        lines.extend(section_header(
+            &format!("Excluded by policy ({})", state.data.scope_omitted.len()),
+            width,
+            p,
+            nc,
+        ));
+        for (path, reason) in &state.data.scope_omitted {
+            lines.push(Line::from(vec![
+                Span::styled("  - ", fg_style(p.failure, nc).add_modifier(Modifier::BOLD)),
+                Span::styled(safe(path), fg_style(p.text, nc)),
+                Span::styled(format!("  ({})", safe(reason)), fg_style(p.muted, nc)),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "▸ CLI  ",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "aftermath start --label \"my bug\"",
+            fg_style(p.highlight, nc),
+        ),
+    ]));
+}
+
+fn build_timeline_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    p: &ScenePalette,
+    nc: bool,
+    width: usize,
+) -> Option<usize> {
+    lines.push(Line::from(Span::styled(
+        "Read-only session replay log — scrubbing never edits your working tree.",
+        fg_style(p.muted, nc),
+    )));
     let total_cp = state.data.checkpoints.len();
     let gauge = scrub_gauge(
         state.scrub_cp_idx,
@@ -1391,68 +1538,103 @@ fn build_timeline_lines<'a>(
                 },
                 total_cp
             ),
-            fg_style(p.highlight, nc),
+            fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "   [f] failures: {}",
+                if state.filter_failures { "ON" } else { "OFF" }
+            ),
+            fg_style(
+                if state.filter_failures {
+                    p.failure
+                } else {
+                    p.muted
+                },
+                nc,
+            ),
         ),
     ]));
+
+    let sid = state
+        .data
+        .session
+        .as_ref()
+        .map(|s| s.id.as_str())
+        .unwrap_or("");
     if let Some(cp) = state.data.checkpoints.get(state.scrub_cp_idx) {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} · {} · {}",
-                safe(&cp.id),
-                safe(&cp.completeness),
-                safe(&cp.label)
-            ),
-            fg_style(p.verified, nc),
-        )));
+        lines.push(card_row(
+            p.verified,
+            vec![
+                pill_span(short_id(&cp.id, sid), p.bg, p.verified, nc),
+                Span::styled(
+                    format!("  {}  ", safe(&cp.label)),
+                    fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("({})", safe(&cp.completeness)),
+                    fg_style(p.muted, nc),
+                ),
+            ],
+            p,
+            nc,
+        ));
     }
-    lines.push(Line::from(Span::styled(
-        format!(
-            "Filter failures [f]: {}  ·  [←/→] Read-only scrub  ·  [Enter] Diff",
-            if state.filter_failures { "ON" } else { "OFF" }
-        ),
-        fg_style(p.muted, nc),
-    )));
-    lines.push(Line::from(Span::styled(
-        "─".repeat(width.saturating_sub(2)),
-        fg_style(p.border, nc),
-    )));
+    lines.push(Line::from(""));
 
     let events = state.filtered_events();
     if events.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No timeline events recorded yet.",
+            "No timeline events recorded yet. Press [d] on Overview to load the demo.",
             fg_style(p.muted, nc),
         )));
-        return;
+        return None;
     }
+
+    lines.extend(section_header(
+        "Events  (↑/↓ select · ←/→ scrub · Enter diff)",
+        width,
+        p,
+        nc,
+    ));
+    let mut selected_visual_row = None;
     for (idx, ev) in events.iter().enumerate() {
         let sel = idx == state.selected_event_idx;
-        let (node, col) = match ev.verdict.as_deref() {
-            Some("fail") | Some("timeout") => ("◆", p.failure),
-            Some("pass") => ("●", p.verified),
-            _ => ("○", p.primary),
+        if sel {
+            selected_visual_row = Some(lines.len());
+        }
+        let (tag, col) = match (ev.kind.as_str(), ev.verdict.as_deref()) {
+            ("check_run", Some("pass")) => ("PASS ", p.verified),
+            ("check_run", Some("fail")) => ("FAIL ", p.failure),
+            ("check_run", Some("timeout")) => ("TIME ", p.failure),
+            ("check_run", _) => ("RUN  ", p.primary),
+            ("checkpoint", _) => ("SNAP ", p.primary),
+            ("session_start", _) => ("START", p.secondary),
+            ("session_stop", _) => ("STOP ", p.muted),
+            ("policy_skip", _) => ("SKIP ", p.failure),
+            _ => ("EVENT", p.muted),
         };
         let row_bg = if sel && !nc {
             to_color(p.surface_elevated, false)
         } else {
             to_color(p.surface, nc)
         };
+        let clean_summary = strip_session_prefix(&safe(&ev.summary), sid);
         lines.push(Line::from(vec![
             Span::styled(
                 if sel { "▌ " } else { "  " },
                 fg_style(p.primary, nc).bg(row_bg),
             ),
-            Span::styled(format!("{node} "), fg_style(col, nc).bg(row_bg)),
             Span::styled(
-                format!(
-                    "#{:02} {} ",
-                    ev.seq,
-                    safe(&ev.time.chars().take(19).collect::<String>())
-                ),
+                format!("{} ", compact_clock(&ev.time)),
                 fg_style(p.muted, nc).bg(row_bg),
             ),
             Span::styled(
-                safe(&ev.summary),
+                format!("[{tag}] "),
+                fg_style(col, nc).bg(row_bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                clean_summary,
                 fg_style(if sel { p.highlight } else { p.text }, nc)
                     .bg(row_bg)
                     .add_modifier(if sel {
@@ -1463,102 +1645,182 @@ fn build_timeline_lines<'a>(
             ),
         ]));
     }
+
+    if let Some(ev) = events.get(state.selected_event_idx) {
+        lines.push(Line::from(""));
+        lines.extend(section_header("Selected event", width, p, nc));
+        lines.push(kv_line(
+            "Event",
+            format!("#{:02} · {} ({})", ev.seq, ev.kind, compact_clock(&ev.time)),
+            p,
+            nc,
+        ));
+        if let Some(cp_id) = &ev.checkpoint_id {
+            lines.push(kv_line("Checkpoint", safe(cp_id), p, nc));
+        }
+        if let Some(run_id) = &ev.run_id {
+            lines.push(kv_line("Run ID", safe(run_id), p, nc));
+        }
+        if let Some(detail) = &ev.detail {
+            lines.push(kv_line("Detail", safe(detail), p, nc));
+        }
+    }
+    selected_visual_row
 }
 
-fn build_investigate_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
+fn build_investigate_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
     p: &ScenePalette,
     nc: bool,
+    width: usize,
 ) {
+    lines.push(Line::from(Span::styled(
+        "Compare the failing snapshot with the passing one to rank likely edits.",
+        fg_style(p.muted, nc),
+    )));
+    lines.push(Line::from(""));
+
+    let sid = state
+        .data
+        .session
+        .as_ref()
+        .map(|s| s.id.as_str())
+        .unwrap_or("");
     if let Some(pair) = &state.data.paired_incident {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "FAIL ",
-                fg_style(p.failure, nc).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    "{} · exit {} · {}",
-                    safe(&pair.check_name),
-                    pair.failure_signature.exit,
-                    safe(&pair.failure_signature.marker)
-                ),
-                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(format!(
-            "Pair: {} ({})  →  {}",
-            safe(&pair.fail_run.id),
-            safe(&pair.fail_run.checkpoint_id),
-            pair.pass_run
-                .as_ref()
-                .map(|r| format!("{} ({})", safe(&r.id), safe(&r.checkpoint_id)))
-                .unwrap_or_else(|| "OPEN INCIDENT (no matching pass)".to_string())
-        )));
-        if let Some(prev) = &pair.earlier_pass_run {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "Earlier pass: {} ({})",
-                    safe(&prev.id),
-                    safe(&prev.checkpoint_id)
-                ),
-                fg_style(p.muted, nc),
-            )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Ranked candidates (explanations only — no invented confidence scores):",
-            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-        )));
-        for c in &state.data.candidates {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  [{:<12}] ", safe(&c.basis)),
-                    fg_style(p.verified, nc),
-                ),
+        lines.push(card_row(
+            p.failure,
+            vec![
+                pill_span("FAIL", p.bg, p.failure, nc),
                 Span::styled(
                     format!(
-                        "{} (+{}/-{})",
-                        safe(&c.path),
-                        c.lines_added,
-                        c.lines_removed
+                        "  {}  ·  exit {}  ·  {}",
+                        safe(&pair.check_name),
+                        pair.failure_signature.exit,
+                        safe(&pair.failure_signature.marker)
                     ),
-                    fg_style(p.highlight, nc),
+                    fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
                 ),
+            ],
+            p,
+            nc,
+        ));
+        let pass_desc = pair
+            .pass_run
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "{} ({})",
+                    short_id(&r.id, sid),
+                    short_id(&r.checkpoint_id, sid)
+                )
+            })
+            .unwrap_or_else(|| "OPEN — no passing run yet".to_string());
+        lines.push(card_row(
+            p.failure,
+            vec![
+                Span::styled("Pair: ", fg_style(p.muted, nc)),
+                Span::styled(
+                    format!(
+                        "{} ({})  →  {pass_desc}",
+                        short_id(&pair.fail_run.id, sid),
+                        short_id(&pair.fail_run.checkpoint_id, sid)
+                    ),
+                    fg_style(p.text, nc),
+                ),
+            ],
+            p,
+            nc,
+        ));
+        lines.push(Line::from(""));
+
+        lines.extend(section_header(
+            &format!(
+                "Ranked candidate files ({}) — explanations, not proof",
+                state.data.candidates.len()
+            ),
+            width,
+            p,
+            nc,
+        ));
+        if state.data.candidates.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No file differences found between the paired snapshots.",
+                fg_style(p.muted, nc),
+            )));
+        }
+        for (i, c) in state.data.candidates.iter().enumerate() {
+            let badge_col = if c.basis == "error-path" {
+                p.verified
+            } else if c.basis == "dependency" || c.basis == "tested-route" {
+                p.primary
+            } else {
+                p.muted
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {}. ", i + 1), fg_style(p.muted, nc)),
+                pill_span(friendly_basis(&c.basis), p.bg, badge_col, nc),
+                Span::styled(
+                    format!("  {}", safe(&c.path)),
+                    fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  +{}", c.lines_added), fg_style(p.verified, nc)),
+                Span::styled(format!("/-{}", c.lines_removed), fg_style(p.failure, nc)),
             ]));
             lines.push(Line::from(Span::styled(
-                format!("                 {}", safe(&c.reason)),
+                format!("     {}", safe(&c.reason)),
                 fg_style(p.muted, nc),
             )));
         }
-        for conf in &pair.confounders {
-            lines.push(Line::from(Span::styled(
-                format!("⚠ Confounder: {}", safe(conf)),
+        if !pair.confounders.is_empty() || !pair.missing_evidence.is_empty() {
+            lines.push(Line::from(""));
+            lines.extend(section_header("Notes & caveats", width, p, nc));
+            for conf in &pair.confounders {
+                lines.push(Line::from(Span::styled(
+                    format!("  ⚠ {}", safe(conf)),
+                    fg_style(p.primary, nc),
+                )));
+            }
+            for miss in &pair.missing_evidence {
+                lines.push(Line::from(Span::styled(
+                    format!("  · {}", safe(miss)),
+                    fg_style(p.muted, nc),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "▸ Next  ",
+                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Press [Enter] or [i] to test smaller edits inside Docker.",
                 fg_style(p.verified, nc),
-            )));
-        }
-        for miss in &pair.missing_evidence {
-            lines.push(Line::from(Span::styled(
-                format!("· Missing evidence: {}", safe(miss)),
-                fg_style(p.muted, nc),
-            )));
-        }
+            ),
+        ]));
     } else {
         lines.push(Line::from(Span::styled(
             "No failing check run recorded to investigate yet.",
             fg_style(p.muted, nc),
         )));
+        lines.push(Line::from(
+            "Press [d] on Overview for a safe 1-min demo, or run `aftermath start`.",
+        ));
     }
 }
 
-fn build_isolate_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
+fn build_isolate_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
     p: &ScenePalette,
     nc: bool,
     width: usize,
 ) {
+    lines.push(Line::from(Span::styled(
+        "Runs small subsets of your fix inside locked-down Docker containers.",
+        fg_style(p.muted, nc),
+    )));
     match &state.data.replay_capability {
         ReplayCapability::Available {
             runner_kind,
@@ -1566,26 +1828,27 @@ fn build_isolate_lines<'a>(
             image_id,
         } => {
             lines.push(Line::from(vec![
-                Span::styled("Runner  ", fg_style(p.muted, nc)),
+                pill_span("DOCKER READY", p.bg, p.verified, nc),
                 Span::styled(
                     format!(
-                        "{} · {} ({})",
+                        "  {} · {} ({})",
                         safe(runner_kind),
                         safe(image),
                         safe(&image_id[..image_id.len().min(19)])
                     ),
-                    fg_style(p.verified, nc),
+                    fg_style(p.muted, nc),
                 ),
             ]));
         }
         ReplayCapability::Unavailable { reason } => {
+            lines.push(Line::from(vec![
+                pill_span("OFFLINE", p.bg, p.failure, nc),
+                Span::styled(format!("  {}", safe(reason)), fg_style(p.failure, nc)),
+            ]));
             lines.push(Line::from(Span::styled(
-                format!("Container replay unavailable: {}", safe(reason)),
-                fg_style(p.failure, nc),
+                "Unisolated host execution is disabled. Timeline & review stay usable.",
+                fg_style(p.muted, nc),
             )));
-            lines.push(Line::from(
-                "Unisolated host fallback is strictly disabled. Timeline & review remain usable.",
-            ));
         }
     }
     lines.push(Line::from(""));
@@ -1598,148 +1861,310 @@ fn build_isolate_lines<'a>(
             .as_ref()
             .map(|r| r.max_trials)
             .unwrap_or(24);
-        let bar = progress_bar(used, limit, width.saturating_sub(18).clamp(10, 32));
-        lines.push(Line::from(vec![
-            Span::styled(
-                "REPLAYING  ",
-                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(bar, fg_style(p.primary, nc)),
-            Span::styled(format!("  {used}/{limit}"), fg_style(p.highlight, nc)),
-        ]));
+        let bar = progress_bar(used, limit, width.saturating_sub(24).clamp(10, 30));
+        lines.push(card_row(
+            p.primary,
+            vec![
+                pill_span("REPLAYING", p.bg, p.primary, nc),
+                Span::styled(
+                    format!("  {bar}  {used}/{limit}"),
+                    fg_style(p.highlight, nc),
+                ),
+            ],
+            p,
+            nc,
+        ));
         lines.push(Line::from(Span::styled(
-            format!("{}  ·  [Esc] Cancel safely", safe(&job.status_line)),
+            format!("  {}  ·  [Esc] Cancel safely", safe(&job.status_line)),
             fg_style(p.muted, nc),
         )));
         lines.push(Line::from(""));
-        for t in job.live_trials.iter().rev().take(8) {
-            let col = if t.outcome.as_str() == "passed" {
-                p.verified
-            } else {
-                p.failure
-            };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  #{:02} [{:<13}] {} ({}ms)",
-                    t.id,
-                    t.phase.as_str(),
-                    t.outcome.as_str(),
-                    t.duration_ms
+        lines.extend(section_header("Live container trials", width, p, nc));
+        for t in job.live_trials.iter().rev() {
+            let (lbl, col) = outcome_badge(t.outcome.as_str(), p, nc);
+            lines.push(Line::from(vec![
+                Span::styled(format!("  #{:02} ", t.id), fg_style(p.muted, nc)),
+                Span::styled(
+                    format!("{:<12} ", human_phase(t.phase.as_str())),
+                    fg_style(p.text, nc),
                 ),
-                fg_style(col, nc),
-            )));
+                pill_span(lbl, p.bg, col, nc),
+                Span::styled(
+                    format!(
+                        "  {}ms{}",
+                        t.duration_ms,
+                        if t.cached { " (cached)" } else { "" }
+                    ),
+                    fg_style(p.muted, nc),
+                ),
+            ]));
         }
     } else if let Some(iso) = &state.data.isolation {
+        let is_verified = iso.evidence.as_str() == "verified_for_check";
+        let badge_col = if is_verified { p.verified } else { p.primary };
         let bar = progress_bar(
             iso.trials_used,
             iso.trials_limit,
-            width.saturating_sub(22).clamp(10, 32),
+            width.saturating_sub(26).clamp(10, 28),
         );
+        lines.push(card_row(
+            badge_col,
+            vec![
+                pill_span(
+                    if is_verified {
+                        "VERIFIED"
+                    } else {
+                        "INCONCLUSIVE"
+                    },
+                    p.bg,
+                    badge_col,
+                    nc,
+                ),
+                Span::styled(
+                    format!("  {bar}  {}/{}", iso.trials_used, iso.trials_limit),
+                    fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+                ),
+            ],
+            p,
+            nc,
+        ));
+        lines.push(card_row(
+            badge_col,
+            vec![Span::styled(safe(&iso.reason), fg_style(p.text, nc))],
+            p,
+            nc,
+        ));
+        lines.push(Line::from(""));
+
+        lines.extend(section_header("Result files", width, p, nc));
+        if iso.candidate_files.is_empty() {
+            lines.push(kv_line("Kept", "(none isolated)".into(), p, nc));
+        } else {
+            for f in &iso.candidate_files {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "  ✓ KEEP     ",
+                        fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        safe(f),
+                        fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+        }
+        for f in &iso.discarded_files {
+            lines.push(Line::from(vec![
+                Span::styled("  · DISCARD  ", fg_style(p.muted, nc)),
+                Span::styled(safe(f), fg_style(p.muted, nc)),
+            ]));
+        }
+
+        if !iso.trials.is_empty() {
+            lines.push(Line::from(""));
+            lines.extend(section_header(
+                &format!("Trial log ({})", iso.trials.len()),
+                width,
+                p,
+                nc,
+            ));
+            for t in &iso.trials {
+                let (lbl, col) = outcome_badge(t.outcome.as_str(), p, nc);
+                let cache_tag = if t.cached { " · cached" } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  #{:02} ", t.id), fg_style(p.muted, nc)),
+                    Span::styled(
+                        format!("{:<12} ", human_phase(t.phase.as_str())),
+                        fg_style(p.text, nc),
+                    ),
+                    pill_span(lbl, p.bg, col, nc),
+                    Span::styled(
+                        format!("  {}ms{cache_tag}", t.duration_ms),
+                        fg_style(p.muted, nc),
+                    ),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
-                format!("{}  ", iso.evidence.display_label()),
-                fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+                "▸ Next  ",
+                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(bar, fg_style(p.verified, nc)),
             Span::styled(
-                format!("  {}/{}", iso.trials_used, iso.trials_limit),
-                fg_style(p.highlight, nc),
+                "[Enter] Open Verify proof  ·  [r] Re-run Docker  ·  [e] Export",
+                fg_style(p.verified, nc),
             ),
         ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(safe(&iso.reason)));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("Kept      ", fg_style(p.verified, nc)),
-            Span::styled(iso.candidate_files.join(", "), fg_style(p.highlight, nc)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Discarded ", fg_style(p.muted, nc)),
-            Span::styled(
-                if iso.discarded_files.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    iso.discarded_files.join(", ")
-                },
-                fg_style(p.muted, nc),
-            ),
-        ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "[Enter] Open Verify proof  ·  [r] Re-run in Docker  ·  [e] Export",
-            fg_style(p.primary, nc),
-        )));
     } else if state.data.pending_isolation.is_some()
         && matches!(
             state.data.replay_capability,
             ReplayCapability::Available { .. }
         )
     {
-        lines.push(Line::from(Span::styled(
-            "Press [Enter] to start restricted Docker replay (network=none, no host mounts).",
-            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-        )));
+        lines.push(card_row(
+            p.primary,
+            vec![Span::styled(
+                "Ready to run restricted container replay (--network=none, no host mounts).",
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            )],
+            p,
+            nc,
+        ));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("▸ Press ", fg_style(p.muted, nc)),
+            pill_span("Enter", p.bg, p.verified, nc),
+            Span::styled(
+                " to start finding the minimal culprit file.",
+                fg_style(p.text, nc),
+            ),
+        ]));
     } else {
+        lines.push(Line::from(Span::styled(
+            "Need both a failing and passing snapshot before Docker isolation can run.",
+            fg_style(p.muted, nc),
+        )));
         lines.push(Line::from(
-            "Run `aftermath isolate latest --budget 24` to execute bounded container replay.",
+            "Press [d] on Overview for the 1-min demo, or run `aftermath isolate latest --budget 24`.",
         ));
     }
 }
 
-fn build_verify_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
+fn build_verify_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
     p: &ScenePalette,
     nc: bool,
     width: usize,
 ) {
+    lines.push(Line::from(Span::styled(
+        "Repeated clean-container control checks confirming the isolated change.",
+        fg_style(p.muted, nc),
+    )));
+    lines.push(Line::from(""));
+
     if let Some(iso) = &state.data.isolation {
-        lines.push(Line::from(Span::styled(
-            friendly_evidence(iso.evidence.as_str()),
-            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(Span::styled(
-            format!("Evidence label: {}", iso.evidence.as_str()),
-            fg_style(p.muted, nc),
-        )));
-        lines.push(Line::from(Span::styled(
-            "─".repeat(width.saturating_sub(2)),
-            fg_style(p.border, nc),
-        )));
-        lines.push(Line::from(Span::styled(
-            "What our 4 clean-container checks showed:",
-            fg_style(p.primary, nc),
-        )));
-        lines.push(Line::from(format!(
-            "  · Original bug still failed:    {}",
-            iso.controls.failing
-        )));
-        lines.push(Line::from(format!(
-            "  · Full fix still passed:        {}",
-            iso.controls.passing
-        )));
-        lines.push(Line::from(format!(
-            "  · Small fix alone passed:       {}",
-            iso.controls.subset
-        )));
-        lines.push(Line::from(format!(
-            "  · Without fix it failed again:  {}",
-            iso.controls.empty
-        )));
+        let is_verified = iso.evidence.as_str() == "verified_for_check";
+        let accent = if is_verified { p.verified } else { p.primary };
+        let badge_txt = if is_verified {
+            "VERIFIED FOR CHECK"
+        } else {
+            "INCONCLUSIVE"
+        };
+        lines.push(card_row(
+            accent,
+            vec![
+                pill_span(badge_txt, p.bg, accent, nc),
+                Span::styled(
+                    format!("  {}", safe(&iso.incident_id)),
+                    fg_style(p.muted, nc),
+                ),
+            ],
+            p,
+            nc,
+        ));
+        lines.push(card_row(
+            accent,
+            vec![Span::styled(
+                friendly_evidence(iso.evidence.as_str()),
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            )],
+            p,
+            nc,
+        ));
+        lines.push(card_row(
+            accent,
+            vec![
+                Span::styled("Culprit file(s): ", fg_style(p.muted, nc)),
+                Span::styled(
+                    if iso.candidate_files.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        iso.candidate_files.join(", ")
+                    },
+                    fg_style(accent, nc).add_modifier(Modifier::BOLD),
+                ),
+            ],
+            p,
+            nc,
+        ));
         lines.push(Line::from(""));
-        lines.push(Line::from(format!(
-            "Removing any single file breaks it? {}",
+
+        lines.extend(section_header(
+            "4 clean-container control checks",
+            width,
+            p,
+            nc,
+        ));
+        let rows = [
+            (
+                "Original bug still fails",
+                iso.controls.failing.as_str(),
+                "matched",
+            ),
+            (
+                "Full fix still passes",
+                iso.controls.passing.as_str(),
+                "passed",
+            ),
+            (
+                "Isolated fix alone passes",
+                iso.controls.subset.as_str(),
+                "passed",
+            ),
+            (
+                "Without fix it fails again",
+                iso.controls.empty.as_str(),
+                "matched",
+            ),
+        ];
+        for (label, val, good_word) in rows {
+            let ok = val.contains(good_word);
+            let sym = if ok { "✓" } else { "·" };
+            let col = if ok { p.verified } else { p.failure };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {sym} "),
+                    fg_style(col, nc).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{label:<28}"), fg_style(p.text, nc)),
+                Span::styled(safe(val), fg_style(col, nc).add_modifier(Modifier::BOLD)),
+            ]));
+        }
+        lines.push(Line::from(""));
+
+        lines.extend(section_header("Summary", width, p, nc));
+        lines.push(kv_line(
+            "Check",
+            format!(
+                "{} (exit {} · {})",
+                safe(&iso.check_name),
+                iso.failure.exit,
+                safe(&iso.failure.marker)
+            ),
+            p,
+            nc,
+        ));
+        lines.push(kv_line(
+            "Trials used",
+            format!("{} / {}", iso.trials_used, iso.trials_limit),
+            p,
+            nc,
+        ));
+        lines.push(kv_line(
+            "Minimality",
             if iso.one_change_minimal {
-                "Yes (locally minimal)"
+                "Yes — removing any single file breaks the check".into()
             } else {
-                "Not proved within budget"
-            }
-        )));
+                "Not proved within trial budget".into()
+            },
+            p,
+            nc,
+        ));
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Limits to keep in mind:",
-            fg_style(p.primary, nc),
-        )));
+
+        lines.extend(section_header("Known limits", width, p, nc));
         for l in &iso.limits {
             lines.push(Line::from(Span::styled(
                 format!("  · {}", safe(l)),
@@ -1747,148 +2172,274 @@ fn build_verify_lines<'a>(
             )));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Press [e] to preview a clean report you can share.",
-            fg_style(p.verified, nc),
-        )));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "▸ Next  ",
+                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Press [e] to preview a clean shareable report (no source code).",
+                fg_style(p.verified, nc),
+            ),
+        ]));
     } else {
         lines.push(Line::from(Span::styled(
-            "No replay verification recorded yet. Run `aftermath isolate` first.",
+            "No verification result yet. Press [i] to run Docker isolation first.",
             fg_style(p.muted, nc),
         )));
     }
 }
 
-fn build_recall_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
+fn build_recall_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
     p: &ScenePalette,
     nc: bool,
+    width: usize,
 ) {
-    lines.push(Line::from(vec![
-        Span::styled(
-            "Search [/]  ",
-            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                "{}{}",
-                safe(&state.recall_query),
-                if state.recall_typing { "▏" } else { "" }
-            ),
-            fg_style(p.highlight, nc),
-        ),
-    ]));
     lines.push(Line::from(Span::styled(
-        "Read-only local index (no raw source text; never executes commands).",
+        "Read-only local memory of past incidents (never stores source or runs commands).",
         fg_style(p.muted, nc),
     )));
     lines.push(Line::from(""));
+    lines.push(card_row(
+        if state.recall_typing {
+            p.verified
+        } else {
+            p.primary
+        },
+        vec![
+            Span::styled(
+                "Search [/]  ",
+                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if state.recall_query.is_empty() && !state.recall_typing {
+                    "(press / to filter by error, file, or project)".to_string()
+                } else {
+                    format!(
+                        "{}{}",
+                        safe(&state.recall_query),
+                        if state.recall_typing { "▏" } else { "" }
+                    )
+                },
+                fg_style(
+                    if state.recall_query.is_empty() && !state.recall_typing {
+                        p.muted
+                    } else {
+                        p.highlight
+                    },
+                    nc,
+                ),
+            ),
+        ],
+        p,
+        nc,
+    ));
+    lines.push(Line::from(""));
+
     let items = state.filtered_recall();
+    lines.extend(section_header(
+        &format!("Matches ({})", items.len()),
+        width,
+        p,
+        nc,
+    ));
     if items.is_empty() {
-        lines.push(Line::from(
-            "No matching prior incidents in local recall index.",
-        ));
+        lines.push(Line::from(Span::styled(
+            "  No matching prior incidents in local recall index.",
+            fg_style(p.muted, nc),
+        )));
         return;
     }
     for r in &items {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} · {} · {} · {} · {}",
-                safe(&r.date),
-                safe(&r.project_alias),
-                safe(&r.error_marker),
-                safe(&r.evidence),
-                safe(&r.candidate_files.join(", "))
+        let ev_col = if r.evidence == "verified_for_check" {
+            p.verified
+        } else {
+            p.primary
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::default()),
+            pill_span(
+                &if r.evidence == "verified_for_check" {
+                    "VERIFIED".to_string()
+                } else {
+                    safe(&r.evidence).to_ascii_uppercase()
+                },
+                p.bg,
+                ev_col,
+                nc,
             ),
-            fg_style(p.primary, nc),
-        )));
+            Span::styled(
+                format!("  {}  ", safe(&r.error_marker)),
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} · {}", safe(&r.project_alias), safe(&r.date)),
+                fg_style(p.muted, nc),
+            ),
+        ]));
+        if !r.candidate_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("    Files: {}", safe(&r.candidate_files.join(", "))),
+                fg_style(p.primary, nc),
+            )));
+        }
         lines.push(Line::from(Span::styled(
-            format!("   {}", safe(&r.context_summary)),
-            fg_style(p.muted, nc),
-        )));
-    }
-}
-
-fn build_review_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
-    p: &ScenePalette,
-    nc: bool,
-) {
-    if let Some(rev) = &state.data.review {
-        lines.push(Line::from(Span::styled(
-            safe(&rev.authorship_note),
+            format!("    {}", safe(&r.context_summary)),
             fg_style(p.muted, nc),
         )));
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Check comparisons:",
-            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-        )));
-        for cmp in &rev.check_comparisons {
-            lines.push(Line::from(format!(
-                "  {} → {} ({})",
-                safe(&cmp.check_name),
-                safe(&cmp.status),
-                safe(&cmp.note)
-            )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("Observed file deltas ({}):", rev.changed_files.len()),
-            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
-        )));
-        for d in &rev.changed_files {
-            lines.push(Line::from(format!(
-                "  [{:<8}] {} (+{}/-{})",
-                safe(&d.kind),
-                safe(&d.path),
-                d.lines_added,
-                d.lines_removed
-            )));
-        }
-    } else {
-        lines.push(Line::from("No session review available yet."));
     }
 }
 
-fn build_recovery_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
+fn build_review_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
     p: &ScenePalette,
     nc: bool,
+    width: usize,
 ) {
     lines.push(Line::from(Span::styled(
-        "Preview only — destructive direct recovery is disabled in v0.1.",
-        fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+        "Side-by-side summary of checks run and files edited during this session.",
+        fg_style(p.muted, nc),
     )));
     lines.push(Line::from(""));
+
+    if let Some(rev) = &state.data.review {
+        let total_add: usize = rev.changed_files.iter().map(|d| d.lines_added).sum();
+        let total_del: usize = rev.changed_files.iter().map(|d| d.lines_removed).sum();
+        lines.push(card_row(
+            p.primary,
+            vec![
+                pill_span("SUMMARY", p.bg, p.primary, nc),
+                Span::styled(
+                    format!("  {} file(s) changed  ", rev.changed_files.len()),
+                    fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("+{total_add}"), fg_style(p.verified, nc)),
+                Span::styled(format!("/-{total_del}"), fg_style(p.failure, nc)),
+            ],
+            p,
+            nc,
+        ));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", safe(&rev.authorship_note)),
+            fg_style(p.muted, nc),
+        )));
+        lines.push(Line::from(""));
+
+        lines.extend(section_header("Check comparisons", width, p, nc));
+        for cmp in &rev.check_comparisons {
+            let col = match cmp.status.as_str() {
+                "recovered" | "unchanged_pass" => p.verified,
+                "newly_failing" | "unchanged_fail" => p.failure,
+                _ => p.primary,
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                pill_span(
+                    &cmp.status.replace('_', " ").to_ascii_uppercase(),
+                    p.bg,
+                    col,
+                    nc,
+                ),
+                Span::styled(
+                    format!("  {}  ", safe(&cmp.check_name)),
+                    fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(safe(&cmp.note), fg_style(p.muted, nc)),
+            ]));
+        }
+        lines.push(Line::from(""));
+
+        lines.extend(section_header(
+            &format!("Observed file deltas ({})", rev.changed_files.len()),
+            width,
+            p,
+            nc,
+        ));
+        for d in &rev.changed_files {
+            let col = match d.kind.as_str() {
+                "added" => p.verified,
+                "removed" => p.failure,
+                _ => p.primary,
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                pill_span(&d.kind.to_ascii_uppercase(), p.bg, col, nc),
+                Span::styled(format!("  {}  ", safe(&d.path)), fg_style(p.text, nc)),
+                Span::styled(format!("+{}", d.lines_added), fg_style(p.verified, nc)),
+                Span::styled(format!("/-{}", d.lines_removed), fg_style(p.failure, nc)),
+            ]));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "No session review available yet. Press [d] on Overview for the 1-min demo.",
+            fg_style(p.muted, nc),
+        )));
+    }
+}
+
+fn build_recovery_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    p: &ScenePalette,
+    nc: bool,
+    width: usize,
+) {
+    lines.push(card_row(
+        p.verified,
+        vec![
+            pill_span("SAFE PREVIEW", p.bg, p.verified, nc),
+            Span::styled(
+                "  Direct overwrite is disabled in v0.1.",
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            ),
+        ],
+        p,
+        nc,
+    ));
+    lines.push(Line::from(""));
     if state.data.recovery_items.is_empty() {
-        lines.push(Line::from("No inverse patch delta between checkpoints."));
+        lines.push(Line::from(Span::styled(
+            "No inverse patch delta between checkpoints.",
+            fg_style(p.muted, nc),
+        )));
         return;
     }
     for item in &state.data.recovery_items {
-        let col = if item.status == "clean" {
-            p.primary
-        } else {
-            p.failure
-        };
-        lines.push(Line::from(Span::styled(
-            format!("[{}] {}", safe(&item.status), safe(&item.path)),
-            fg_style(col, nc).add_modifier(Modifier::BOLD),
-        )));
+        let is_clean = item.status == "clean";
+        let col = if is_clean { p.verified } else { p.failure };
+        lines.extend(section_header(&safe(&item.path), width, p, nc));
+        lines.push(Line::from(vec![
+            Span::styled("  ", Style::default()),
+            pill_span(if is_clean { "CLEAN" } else { "CONFLICT" }, p.bg, col, nc),
+            Span::styled(
+                format!(
+                    "  {}",
+                    if is_clean {
+                        "Matches snapshot — safe to export as patch"
+                    } else {
+                        "Live file drifted since snapshot"
+                    }
+                ),
+                fg_style(if is_clean { p.muted } else { p.failure }, nc),
+            ),
+        ]));
         if let Some(reason) = &item.conflict_reason {
             lines.push(Line::from(Span::styled(
-                format!("  {}", safe(reason)),
+                format!("  ⚠ {}", safe(reason)),
                 fg_style(p.failure, nc),
             )));
         }
-        for pline in item.patch_text.lines().take(8) {
-            let lcol = if pline.starts_with('+') {
+        for pline in item.patch_text.lines() {
+            let lcol = if pline.starts_with('+') && !pline.starts_with("+++") {
                 p.verified
-            } else if pline.starts_with('-') {
+            } else if pline.starts_with('-') && !pline.starts_with("---") {
                 p.failure
+            } else if pline.starts_with("@@") {
+                p.primary
             } else {
                 p.muted
             };
@@ -1899,22 +2450,103 @@ fn build_recovery_lines<'a>(
         }
         lines.push(Line::from(""));
     }
+    lines.push(Line::from(vec![
+        Span::styled(
+            "▸ CLI  ",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "aftermath recover --export-patch undo.patch",
+            fg_style(p.highlight, nc),
+        ),
+    ]));
 }
 
-fn build_export_lines<'a>(
-    lines: &mut Vec<Line<'a>>,
-    state: &'a AppState,
+fn build_export_lines(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
     p: &ScenePalette,
     nc: bool,
+    width: usize,
 ) {
-    lines.push(Line::from(Span::styled(
-        "Sanitised teammate export preview (source content omitted by default):",
-        fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
-    )));
+    lines.push(card_row(
+        p.primary,
+        vec![
+            pill_span("SANITISED", p.bg, p.primary, nc),
+            Span::styled(
+                "  Source contents & secrets omitted by default.",
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            ),
+        ],
+        p,
+        nc,
+    ));
     lines.push(Line::from(""));
-    for l in state.data.export_markdown.lines() {
-        lines.push(Line::from(safe(l)));
+    let mut in_code = false;
+    for raw_line in state.data.export_markdown.lines() {
+        let l = safe(raw_line);
+        if l.starts_with("```") {
+            in_code = !in_code;
+            lines.push(Line::from(Span::styled(
+                format!("  {}", "─".repeat(width.saturating_sub(4).max(8))),
+                fg_style(p.border, nc),
+            )));
+            continue;
+        }
+        if in_code {
+            lines.push(card_row(
+                p.primary,
+                vec![Span::styled(format!("  {l}"), fg_style(p.highlight, nc))],
+                p,
+                nc,
+            ));
+        } else if let Some(h) = l.strip_prefix("# ") {
+            lines.push(Line::from(Span::styled(
+                h.to_string(),
+                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                "═".repeat(width.saturating_sub(2).max(8)),
+                fg_style(p.primary, nc),
+            )));
+        } else if let Some(h) = l.strip_prefix("## ") {
+            lines.push(Line::from(Span::styled(
+                h.to_string(),
+                fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+            )));
+        } else if let Some(item) = l.strip_prefix("- ") {
+            if let Some((k, v)) = item.split_once(": ") {
+                lines.push(Line::from(vec![
+                    Span::styled("  • ", fg_style(p.primary, nc)),
+                    Span::styled(format!("{k:<18}"), fg_style(p.muted, nc)),
+                    Span::styled(v.replace('`', "").replace("**", ""), fg_style(p.text, nc)),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("  • ", fg_style(p.primary, nc)),
+                    Span::styled(item.to_string(), fg_style(p.text, nc)),
+                ]));
+            }
+        } else if l.starts_with('_') && l.ends_with('_') {
+            lines.push(Line::from(Span::styled(
+                l.trim_matches('_').to_string(),
+                fg_style(p.muted, nc),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(l, fg_style(p.text, nc))));
+        }
     }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "▸ CLI  ",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "aftermath export --format markdown  |  --format json",
+            fg_style(p.highlight, nc),
+        ),
+    ]));
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
@@ -2228,10 +2860,10 @@ fn draw_command_palette(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let p = &theme_definition(state.active_theme_id()).palette;
     let nc = state.no_color;
-    let modal = centered_rect(64, 54, area);
+    let modal = centered_rect(72, 68, area);
     frame.render_widget(Clear, modal);
     let block = Block::default()
-        .title(" Keybindings & Safety Notes ")
+        .title(" Guide · Keys & CLI Quick Reference ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(fg_style(p.primary, nc))
@@ -2241,37 +2873,44 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(block, modal);
     let lines = vec![
         Line::from(Span::styled(
-            "1. How AFTERMATH works",
+            "1. Workflow",
             fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  [d] Load a safe 1-min demo bug   [i] Find culprit in Docker"),
-        Line::from("  [e] Export clean shareable report  (never includes source)"),
+        Line::from("  [d] Load safe 1-min demo bug     [i] Isolate culprit in Docker"),
+        Line::from("  [e] Preview clean report         [↑/↓] Scroll long screens"),
+        Line::from("  [/] Search past incidents        [Ctrl+P] Command palette"),
         Line::from(""),
         Line::from(Span::styled(
-            "2. Left Theme Canvas (live & interactive)",
+            "2. Live Theme Canvas (left side)",
             fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  1-9, 0 or [ / ] or click pills   Switch all 10 live scenes"),
-        Line::from("  Drag / scroll on artwork         Scrub time backward/forward"),
-        Line::from("  Space · s · R · t                Pulse · Save · Splash · Picker"),
+        Line::from("  1-9, 0 / [ ] / click pills       Switch all 10 live themes"),
+        Line::from("  Drag or scroll on artwork        Scrub time backward/forward"),
+        Line::from("  Space · s · R · t · a · p        Pulse · Save · Splash · Picker"),
         Line::from(""),
         Line::from(Span::styled(
-            "3. Safety Guarantee",
-            fg_style(p.verified, nc).add_modifier(Modifier::BOLD),
+            "3. CLI Commands",
+            fg_style(p.primary, nc).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Browsing or scrubbing NEVER edits your files or runs commands."),
-        Line::from("  Press [Esc] or [?] to close this guide."),
+        Line::from("  aftermath init | start | run | checkpoint | stop"),
+        Line::from("  aftermath timeline | investigate | isolate | verify | export"),
+        Line::from("  aftermath review | recall <q> | recover | forget <id>"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press [Esc] or [?] to close.",
+            fg_style(p.verified, nc),
+        )),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 }
 
 fn draw_diff_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let p = &theme_definition(state.active_theme_id()).palette;
     let nc = state.no_color;
-    let modal = centered_rect(84, 76, area);
+    let modal = centered_rect(86, 80, area);
     frame.render_widget(Clear, modal);
     let block = Block::default()
-        .title(" Checkpoint Diff (Read-Only · decorative art suppressed) ")
+        .title(" Checkpoint Diff (Read-Only · art hidden) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(fg_style(p.primary, nc))
@@ -2282,35 +2921,45 @@ fn draw_diff_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let mut lines = Vec::new();
     if state.data.diffs.is_empty() {
-        lines.push(Line::from("No file delta between recorded checkpoints."));
+        lines.push(Line::from(Span::styled(
+            "No file delta between recorded checkpoints.",
+            fg_style(p.muted, nc),
+        )));
     } else {
         for d in &state.data.diffs {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "[{}] {} (+{}/-{})",
-                    safe(&d.kind),
-                    safe(&d.path),
-                    d.lines_added,
-                    d.lines_removed
+            let col = match d.kind.as_str() {
+                "added" => p.verified,
+                "removed" => p.failure,
+                _ => p.primary,
+            };
+            lines.push(Line::from(vec![
+                pill_span(&d.kind.to_ascii_uppercase(), p.bg, col, nc),
+                Span::styled(
+                    format!("  {}  ", safe(&d.path)),
+                    fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
                 ),
-                fg_style(p.highlight, nc).add_modifier(Modifier::BOLD),
-            )));
-            for l in d.before.lines().take(5) {
+                Span::styled(format!("+{}", d.lines_added), fg_style(p.verified, nc)),
+                Span::styled(format!("/-{}", d.lines_removed), fg_style(p.failure, nc)),
+            ]));
+            for l in d.before.lines() {
                 lines.push(Line::from(Span::styled(
-                    format!("- {}", safe(l)),
+                    format!("  - {}", safe(l)),
                     fg_style(p.failure, nc),
                 )));
             }
-            for l in d.after.lines().take(5) {
+            for l in d.after.lines() {
                 lines.push(Line::from(Span::styled(
-                    format!("+ {}", safe(l)),
+                    format!("  + {}", safe(l)),
                     fg_style(p.verified, nc),
                 )));
             }
             lines.push(Line::from(""));
         }
     }
-    lines.push(Line::from("Press Esc or Enter to close."));
+    lines.push(Line::from(Span::styled(
+        "Press [Esc] or [Enter] to close.",
+        fg_style(p.muted, nc),
+    )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
@@ -2665,5 +3314,225 @@ mod tests {
         assert!(state.scroll_offset > 0);
         state.set_view(AppView::Overview);
         assert_eq!(state.scroll_offset, 0);
+    }
+
+    #[test]
+    fn all_nine_content_views_render_clean_structured_cards() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path());
+        let session = crate::store::SessionRecord {
+            id: "s-20261228182352-aa13".into(),
+            root_id: "r1".into(),
+            root_path: tmp.path().to_string_lossy().into_owned(),
+            project_alias: "itinerary-svc".into(),
+            label: "demo".into(),
+            mode: "explicit".into(),
+            state: "STOPPED".into(),
+            started_at: "2026-12-28T18:23:52Z".into(),
+            stopped_at: Some("2026-12-28T18:25:23Z".into()),
+            include_patterns: vec![],
+            exclude_patterns: vec![],
+            max_file_kib: 256,
+            max_session_mib: 64,
+            retention_days: 14,
+            config_digest: "d".into(),
+            bytes_used: 0,
+        };
+        let r1 = crate::store::RunRecord {
+            id: "s-20261228182352-aa13-r01".into(),
+            session_id: session.id.clone(),
+            checkpoint_id: "s-20261228182352-aa13-c01".into(),
+            seq: 1,
+            time: "2026-12-28T18:24:00Z".into(),
+            check_name: "itinerary".into(),
+            check_digest: "d".into(),
+            image_id: "sha256:abc".into(),
+            verdict: "fail".into(),
+            exit_code: 1,
+            duration_ms: 410,
+            signature: Some("CACHE_MISS".into()),
+            summary: "Matched original failure".into(),
+        };
+        let r2 = crate::store::RunRecord {
+            id: "s-20261228182352-aa13-r02".into(),
+            session_id: session.id.clone(),
+            checkpoint_id: "s-20261228182352-aa13-c02".into(),
+            seq: 2,
+            time: "2026-12-28T18:25:07Z".into(),
+            check_name: "itinerary".into(),
+            check_digest: "d".into(),
+            image_id: "sha256:abc".into(),
+            verdict: "pass".into(),
+            exit_code: 0,
+            duration_ms: 390,
+            signature: None,
+            summary: "Check exited 0".into(),
+        };
+        let pair = crate::incident::pair_incident(&[r1.clone(), r2.clone()], None, None, None);
+        let data = LoadedWorkspaceData {
+            session: Some(session.clone()),
+            events: vec![crate::store::EventRecord {
+                session_id: session.id.clone(),
+                seq: 1,
+                time: "2026-12-28T18:24:00Z".into(),
+                kind: "check_run".into(),
+                summary: "Run s-20261228182352-aa13-r01 itinerary fail".into(),
+                checkpoint_id: Some("s-20261228182352-aa13-c01".into()),
+                run_id: Some(r1.id.clone()),
+                verdict: Some("fail".into()),
+                detail: Some("CACHE_MISS".into()),
+            }],
+            checkpoints: vec![crate::store::CheckpointRecord {
+                id: "s-20261228182352-aa13-c01".into(),
+                session_id: session.id.clone(),
+                seq: 1,
+                label: "initial".into(),
+                time: "2026-12-28T18:23:53Z".into(),
+                manifest_digest: "m1".into(),
+                completeness: "complete".into(),
+                omitted_paths: vec![],
+                runtime: crate::store::RuntimeFacts {
+                    os: "windows".into(),
+                    runner_mode: "docker-restricted".into(),
+                    runner_image: "aftermath-fixture:local".into(),
+                    image_id: "sha256:abc".into(),
+                    cwd: ".".into(),
+                    env_present: vec![],
+                },
+                bytes_used: 100,
+            }],
+            runs: vec![r1, r2],
+            paired_incident: pair,
+            isolation: Some(crate::reduce::IsolationResult {
+                incident_id: "i-demo1234".into(),
+                check_name: "itinerary".into(),
+                from_checkpoint_id: "c01".into(),
+                to_checkpoint_id: "c02".into(),
+                image_id: "sha256:abc".into(),
+                runner_mode: "docker-restricted".into(),
+                evidence: crate::incident::EvidenceLabel::VerifiedForCheck,
+                failure: crate::incident::FailureSignature {
+                    exit: 1,
+                    marker: "CACHE_MISS".into(),
+                    summary: "CACHE_MISS".into(),
+                },
+                candidate_files: vec!["src/cache.rs".into()],
+                best_tested_set: vec!["src/cache.rs".into()],
+                discarded_files: vec!["src/routes.rs".into()],
+                trials: vec![crate::reduce::TrialRecord {
+                    id: 1,
+                    phase: crate::reduce::TrialPhase::ControlFail,
+                    applied_files: vec![],
+                    removed_files: vec![],
+                    outcome: crate::replay::TrialOutcome::MatchedFailure,
+                    exit_code: Some(1),
+                    marker: Some("CACHE_MISS".into()),
+                    duration_ms: 420,
+                    cached: false,
+                    input_digest: "abc".into(),
+                    container_id: None,
+                    note: "matched".into(),
+                }],
+                trials_used: 11,
+                trials_limit: 24,
+                elapsed_ms: 420,
+                time_limit_ms: 180000,
+                controls: crate::export::ReportControls {
+                    failing: "2/2 matched".into(),
+                    passing: "2/2 passed".into(),
+                    subset: "2/2 passed".into(),
+                    empty: "2/2 matched".into(),
+                },
+                one_change_minimal: true,
+                limits: vec!["Only itinerary replayed.".into()],
+                reason: "src/cache.rs isolated cleanly.".into(),
+                cancelled: false,
+            }),
+            recall_items: vec![crate::store::RecallRecord {
+                id: "rc-1".into(),
+                session_id: session.id.clone(),
+                project_alias: "itinerary-svc".into(),
+                date: "2026-12-28".into(),
+                check_name: "itinerary".into(),
+                error_marker: "CACHE_MISS".into(),
+                runtime_summary: "windows".into(),
+                evidence: "verified_for_check".into(),
+                candidate_files: vec!["src/cache.rs".into()],
+                context_summary: "Isolated key bug".into(),
+            }],
+            recovery_items: vec![crate::recover::RecoveryPatchItem {
+                path: "src/cache.rs".into(),
+                status: "clean".into(),
+                base_digest: "b1".into(),
+                target_digest: "t1".into(),
+                live_digest: "t1".into(),
+                conflict_reason: None,
+                patch_text: "@@ -1 +1 @@\n-old\n+new".into(),
+            }],
+            review: Some(crate::review::SessionReview {
+                session_id: session.id.clone(),
+                from_checkpoint: Some("c01".into()),
+                to_checkpoint: Some("c02".into()),
+                authorship_note: "Observed deltas only.".into(),
+                check_comparisons: vec![crate::review::CheckOutcomeComparison {
+                    check_name: "itinerary".into(),
+                    status: "recovered".into(),
+                    earlier_verdict: Some("fail".into()),
+                    latest_verdict: Some("pass".into()),
+                    note: "fail -> pass".into(),
+                }],
+                changed_files: vec![crate::rank::FileDiffEntry {
+                    path: "src/cache.rs".into(),
+                    kind: "modified".into(),
+                    before: "old".into(),
+                    after: "new".into(),
+                    lines_added: 1,
+                    lines_removed: 1,
+                }],
+            }),
+            export_markdown: "# AFTERMATH Incident Report\n\n- Evidence: **verified_for_check**\n\n```sh\naftermath verify i-demo1234\n```".into(),
+            scope_included: vec!["src/cache.rs".into()],
+            scope_omitted: vec![(".env".into(), "Sensitive path".into())],
+            ..Default::default()
+        };
+
+        let views = [
+            (AppView::Start, "Capture policy"),
+            (AppView::Timeline, "Selected event"),
+            (AppView::Investigate, "Ranked candidate files"),
+            (AppView::Isolate, "Result files"),
+            (AppView::Verify, "VERIFIED FOR CHECK"),
+            (AppView::Recall, "Matches (1)"),
+            (AppView::Review, "Check comparisons"),
+            (AppView::Recovery, "SAFE PREVIEW"),
+            (AppView::Export, "SANITISED"),
+        ];
+        for (v, expected) in views {
+            let state = AppState::new(
+                dirs.clone(),
+                AppearanceConfig::default(),
+                None,
+                None,
+                false,
+                v,
+                false,
+                data.clone(),
+            );
+            let mut term = Terminal::new(TestBackend::new(136, 42)).unwrap();
+            term.draw(|f| draw_frame(f, &state, Instant::now()))
+                .unwrap();
+            let rendered: String = term
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                rendered.contains(expected),
+                "view {:?} missing `{expected}`",
+                v
+            );
+        }
     }
 }
